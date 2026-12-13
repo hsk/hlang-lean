@@ -1,0 +1,19 @@
+name = "hlang"
+version = "0.1.0"
+defaultTargets = ["Hlang", "asmbench"]
+testDriver = "asmtest"
+
+[[lean_lib]]
+name = "Hlang"
+
+[[lean_exe]]
+name = "asmbench"
+root = "bench.Main"
+
+[[lean_exe]]
+name = "asmtest"
+root = "test.Main"
+
+[[lean_exe]]
+name = "codectool"
+root = "test.CodecTool"

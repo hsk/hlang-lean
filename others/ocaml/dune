@@ -1,0 +1,4 @@
+(executables
+ (names asmbench gen_fixtures)
+ (modules asm dis asmbench gen_fixtures)
+ (libraries unix))

@@ -1,0 +1,7 @@
+.lake/
+_build/
+__pycache__/
+bench/out/
+others/rust/target/
+others/c/build*/
+others/cpp/build*/

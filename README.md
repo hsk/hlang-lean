@@ -1,0 +1,48 @@
+# hlang-lean
+
+[HLang](https://github.com/hsk/HLang) のツールを Lean 4 に移植し、OCaml 版と比べる実験。
+比較用に Rust・C・C++ 版も置く。比べるのは、ビルド時間、ビルド用ディレクトリのサイズ、
+実行性能、Windows・macOS・Linux での環境構築の手間。
+
+移植したのは Z80 アセンブラです。移植元は `src/asm.ml` です。
+
+ほかに、比較とは別の Lean だけのモジュールとして、zlib 形式の圧縮と展開（`Hlang/Zlib.lean`）、
+PNG の読み書き（`Hlang/Png.lean`、インターレースは未対応）、
+アニメーション GIF の読み書き（`Hlang/Gif.lean`）があります。
+
+`Hlang/ZlibProofs.lean` は、ビット列の往復、固定ハフマン符号の復号、LZ77 の往復を証明しています。
+固定ハフマンだけを使う `compressFixed` については、全体の往復（`decompress (compressFixed data) limit = .ok data`、
+ただし `data.size ≤ limit`）を証明しています。方式を選ぶ `compress` の往復は証明していません。
+
+見つかった問題と修正、残っていることは [docs/zlib-image-notes.md](docs/zlib-image-notes.md) にあります。
+
+| 版 | 場所 |
+|---|---|
+| Lean | `Hlang/Asm.lean` |
+| OCaml（移植元の写し） | `others/ocaml/` |
+| Rust | `others/rust/` |
+| C | `others/c/` |
+| C++ | `others/cpp/` |
+
+データの持ち方（命令名とレジスタ名は文字列、式は木）と、2回なめる手順はそろえています。
+各言語で自然な書き方にしたため、次の点は同じではありません。
+
+- C 版はノードを解放しない。
+- 命令名の表引きは、言語ごとに `match`、線形探索、ハッシュ表と違う。
+- OCaml 版には、他の版にないコンパイラ用の表（`prims`、`writes`）が残っている。
+
+## 必要なもの
+
+- Lean: [elan](https://github.com/leanprover/elan)（版は `lean-toolchain` が指定）
+- 比較と計測: OCaml 5 と dune、Rust、C/C++ コンパイラ、CMake（あれば Ninja）、Python 3
+
+## 使い方
+
+```sh
+lake build                 # Lean 版をビルド
+lake test                  # 全 703 命令を照合（Lean だけでよい）
+python3 bench/check.py     # 全版を照合
+python3 test/check_codecs.py  # zlib・PNG・GIF を照合（GIF は Pillow が必要）
+python3 bench/run.py > results/名前.md   # 全版を測る（ビルドし直すので数分かかる）
+python3 bench/sizes.py > results/名前-sizes.md  # ビルド用ディレクトリの内訳を測る
+```
