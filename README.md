@@ -13,6 +13,8 @@ PNG の読み書き（`Hlang/Png.lean`、インターレースは未対応）、
 `Hlang/ZlibProofs.lean` は、ビット列の往復、固定ハフマン符号の復号、LZ77 の往復を証明しています。
 全体の往復（`data.size ≤ limit` なら `decompress (compress data) limit = .ok data`）を証明しています。
 固定ハフマンだけを使う `compressFixed` も同様です。
+`Hlang/PngProofs.lean` は、大きさが範囲内の画像なら PNG の `encode` が必ず成功し、`decode` すると元に戻ることを証明しています。
+圧縮結果が無圧縮の大きさ（元のデータとヘッダ・CRC）を超えないことも証明しています。
 
 見つかった問題と修正、残っていることは [docs/zlib-image-notes.md](docs/zlib-image-notes.md) にあります。
 

@@ -523,26 +523,36 @@ def writeStored (data : ByteArray) (last p to_ : Nat) (w : Writer) : Writer :=
   if p + n < to_ then writeStored data last (p + n) to_ w else w
 termination_by to_ - p
 
+/-- 長さと距離の追加ビットの合計 -/
+def extraCost (tokens : Array Token) : Nat := tokens.foldl (fun n t =>
+  if t.back = 0 then n
+  else n + lenExtra[codeFor lenBase t.len]! + distExtra[codeFor distBase t.back]!) 0
+
+/-- ブロックの中身（トークンと終端記号）を書くのに必要なビット数 -/
+def bodyCost (litLen distLen : Array Nat) (tokens : Array Token) : Nat := tokens.foldl (fun n t =>
+  if t.back = 0 then n + litLen[t.len]!
+  else n + litLen[257 + codeFor lenBase t.len]! + distLen[codeFor distBase t.back]!)
+  (extraCost tokens + litLen[256]!)
+
+/-- 動的ハフマンの表を書くのに必要なビット数 -/
+def headerCost (p : Plan) : Nat :=
+  p.runs.foldl (fun n r => n + p.codeLen[r.1]! + r.2.2) (14 + 3 * p.ncode)
+
 /-- `tokens`（元データの `from_..to_`）を、無圧縮・固定・動的のうち短い形で書く -/
 def writeBlock (w : Writer) (data : ByteArray) (tokens : Array Token)
     (from_ to_ : Nat) (last : Nat) : Writer :=
   let plan := makePlan tokens
-  -- 追加ビット
-  let extra := tokens.foldl (fun n t =>
-    if t.back = 0 then n else n + lenExtra[codeFor lenBase t.len]! + distExtra[codeFor distBase t.back]!) 0
-  let cost (litLen distLen : Array Nat) : Nat := tokens.foldl (fun n t =>
-    if t.back = 0 then n + litLen[t.len]!
-    else n + litLen[257 + codeFor lenBase t.len]! + distLen[codeFor distBase t.back]!)
-    (extra + litLen[256]!)
-  let header := plan.runs.foldl (fun n r => n + plan.codeLen[r.1]! + r.2.2) (14 + 3 * plan.ncode)
-  let dynamic := header + cost plan.litLen plan.distLen
-  let fixed := cost fixedLitLengths fixedDistLengths
+  let dynamic := headerCost plan + bodyCost plan.litLen plan.distLen tokens
+  let fixed := bodyCost fixedLitLengths fixedDistLengths tokens
   let bytes := to_ - from_
   let stored := (bytes + 5 * (bytes / 65535 + 1)) * 8
   if stored < min dynamic fixed then
     writeStored data last from_ to_ w
   else if dynamic < fixed && planOk plan tokens then
     writeBody (writeTables (w.put last 1 |>.put 2 2) plan) plan.litLen plan.distLen tokens
+  else if stored < fixed then
+    -- 表が検査に通らなかったとき。固定より無圧縮が短ければ、そちらにする
+    writeStored data last from_ to_ w
   else
     writeBody (w.put last 1 |>.put 1 2) fixedLitLengths fixedDistLengths tokens
 

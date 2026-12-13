@@ -956,15 +956,23 @@ theorem stored_block (limit : Nat) (last : Bool) (q p n : Nat) (data : ByteArray
     exact (reads_pure _).readsAt _
 
 /-- 書いた内容を読むとブロックとして展開される -/
-def Emits (limit : Nat) (last : Bool) (w w' : Writer) (out out' : ByteArray) : Prop :=
-  ∃ l k, Writes w w' l ∧ Block limit last w.toBits.length l out out' k ∧ k ≤ l.length
+def Emits (limit : Nat) (last : Bool) (w w' : Writer) (out out' : ByteArray) (bound : Nat) :
+    Prop :=
+  ∃ l k, Writes w w' l ∧ Block limit last w.toBits.length l out out' k ∧ k ≤ l.length ∧
+    l.length ≤ bound
+
+theorem Emits.mono {limit : Nat} {last : Bool} {w w' : Writer} {o o' : ByteArray} {b b' : Nat}
+    (h : Emits limit last w w' o o' b) (hb : b ≤ b') : Emits limit last w w' o o' b' := by
+  obtain ⟨l, k, h1, h2, h3, h4⟩ := h
+  exact ⟨l, k, h1, h2, h3, Nat.le_trans h4 hb⟩
 
 theorem Emits.trans {limit : Nat} {last : Bool} {w w1 w2 : Writer} {o o1 o2 : ByteArray}
-    (h1 : Emits limit false w w1 o o1) (h2 : Emits limit last w1 w2 o1 o2) :
-    Emits limit last w w2 o o2 := by
-  obtain ⟨l1, k1, a1, b1, c1⟩ := h1
-  obtain ⟨l2, k2, a2, b2, c2⟩ := h2
-  refine ⟨l1 ++ l2, k1 + k2, a1.trans a2, b1.trans ?_, by rw [List.length_append]; omega⟩
+    {n1 n2 : Nat} (h1 : Emits limit false w w1 o o1 n1) (h2 : Emits limit last w1 w2 o1 o2 n2) :
+    Emits limit last w w2 o o2 (n1 + n2) := by
+  obtain ⟨l1, k1, a1, b1, c1, d1⟩ := h1
+  obtain ⟨l2, k2, a2, b2, c2, d2⟩ := h2
+  refine ⟨l1 ++ l2, k1 + k2, a1.trans a2, b1.trans ?_, by rw [List.length_append]; omega,
+    by rw [List.length_append]; omega⟩
   have e : w1.toBits.length = w.toBits.length + l1.length := by rw [a1.1, List.length_append]
   rwa [e] at b2
 
@@ -981,7 +989,7 @@ theorem emits_stored_one (limit : Nat) (last : Bool) (data : ByteArray) (p n : N
     Emits limit last w
       (writeBytes data p n
         ((w.put last.toNat 1 |>.put 0 2).align.put n 16 |>.put (65535 - n) 16))
-      (data.extract 0 p) (data.extract 0 (p + n)) := by
+      (data.extract 0 p) (data.extract 0 (p + n)) (8 * n + 42) := by
   have hlast : last.toNat < 2 ^ 1 := by cases last <;> decide
   have a := put_writes hw last.toNat 1 hlast
   have b := a.trans (put_writes a.2.1 0 2 (by decide))
@@ -998,7 +1006,16 @@ theorem emits_stored_one (limit : Nat) (last : Bool) (data : ByteArray) (p n : N
       rw [b.1]; simp [List.length_append]
     omega
   rw [writeBytes_eq]
-  refine ⟨_, 1, f, ?_, by simp only [List.length_append, length_natBits]; omega⟩
+  have hdata : ((List.range' p n).flatMap fun i => natBits data[i]!.toNat 8).length = 8 * n := by
+    have (q m : Nat) : ((List.range' q m).flatMap fun i => natBits data[i]!.toNat 8).length
+        = 8 * m := by
+      induction m generalizing q with
+      | zero => rfl
+      | succ m ih =>
+        rw [List.range'_succ, List.flatMap_cons, List.length_append, length_natBits, ih]; omega
+    exact this p n
+  refine ⟨_, 1, f, ?_, by simp only [List.length_append, length_natBits]; omega,
+    by simp only [List.length_append, length_natBits, hdata]; omega⟩
   have := stored_block limit last w.toBits.length p n data hn hp hlim
   unfold storedBits at this
   rw [← hpos] at this
@@ -1008,7 +1025,8 @@ theorem writeStored_emits (limit : Nat) (last : Bool) (data : ByteArray) (p to_ 
     (hp : p ≤ to_) (ht : to_ ≤ data.size) (hlim : to_ ≤ limit)
     (w : Writer) (hw : w.Ok) (hwn : w.n < 8) :
     Emits limit last w (writeStored data last.toNat p to_ w)
-      (data.extract 0 p) (data.extract 0 to_) := by
+      (data.extract 0 p) (data.extract 0 to_)
+      (8 * (to_ - p) + 42 * ((to_ - p) / 65535 + 1)) := by
   induction h : to_ - p using Nat.strongRecOn generalizing p w with
   | ind d ih =>
     rw [writeStored]
@@ -1016,14 +1034,58 @@ theorem writeStored_emits (limit : Nat) (last : Bool) (data : ByteArray) (p to_ 
     · rw [ite_eq_left hmore, ite_eq_right (show ¬ p + min 65535 (to_ - p) = to_ by omega)]
       have h1 := emits_stored_one limit false data p (min 65535 (to_ - p)) (by omega) (by omega)
         (by omega) w hw hwn
-      obtain ⟨l, k, a, b, c⟩ := h1
-      refine Emits.trans ⟨l, k, a, b, c⟩ ?_
-      exact ih (to_ - (p + min 65535 (to_ - p))) (by omega) _ (by omega) _ a.2.1 a.2.2.1 rfl
+      obtain ⟨l, k, a, b, c, e⟩ := h1
+      refine (Emits.trans ⟨l, k, a, b, c, e⟩
+        (ih (to_ - (p + min 65535 (to_ - p))) (by omega) _ (by omega) _ a.2.1 a.2.2.1 rfl)).mono ?_
+      omega
     · have e : p + min 65535 (to_ - p) = to_ := by omega
       rw [ite_eq_right hmore, ite_eq_left e]
       have := emits_stored_one limit last data p (min 65535 (to_ - p)) (by omega) (by omega)
         (by omega) w hw hwn
-      rwa [e] at this
+      rw [e] at this
+      exact this.mono (by omega)
+
+/-! ## 見積もりのビット数は、実際に書くビット数と等しい -/
+
+theorem foldl_add {α : Type} (f : α → Nat) (l : List α) (a : Nat) :
+    l.foldl (fun n x => n + f x) a = a + (l.map f).sum := by
+  induction l generalizing a with
+  | nil => simp
+  | cons x xs ih => rw [List.foldl_cons, ih, List.map_cons, List.sum_cons]; omega
+
+theorem length_codeword (lengths : Array Nat) (s : Nat) :
+    (codeword lengths s).length = lengths[s]! := length_natBits _ _
+
+theorem length_bodyBits (litLen distLen : Array Nat) (ts : Array Token) :
+    (bodyBits litLen distLen ts.toList).length = bodyCost litLen distLen ts := by
+  let code : Token → Nat := fun t => if t.back = 0 then litLen[t.len]!
+    else litLen[257 + codeFor lenBase t.len]! + distLen[codeFor distBase t.back]!
+  let extra : Token → Nat := fun t => if t.back = 0 then 0
+    else lenExtra[codeFor lenBase t.len]! + distExtra[codeFor distBase t.back]!
+  have h1 : extraCost ts = (ts.toList.map extra).sum := by
+    have e : (fun (n : Nat) (t : Token) => if t.back = 0 then n
+        else n + lenExtra[codeFor lenBase t.len]! + distExtra[codeFor distBase t.back]!)
+        = fun n t => n + extra t := by
+      funext n t; simp only [extra]; split <;> omega
+    rw [extraCost, ← Array.foldl_toList, e, foldl_add, Nat.zero_add]
+  have h2 : bodyCost litLen distLen ts
+      = extraCost ts + litLen[256]! + (ts.toList.map code).sum := by
+    have e : (fun (n : Nat) (t : Token) => if t.back = 0 then n + litLen[t.len]!
+        else n + litLen[257 + codeFor lenBase t.len]! + distLen[codeFor distBase t.back]!)
+        = fun n t => n + code t := by
+      funext n t; simp only [code]; split <;> omega
+    rw [bodyCost, ← Array.foldl_toList, e, foldl_add]
+  have h3 (l : List Token) : (l.flatMap (tokenBits litLen distLen)).length
+      = (l.map code).sum + (l.map extra).sum := by
+    induction l with
+    | nil => rfl
+    | cons t l ih =>
+      have ht : (tokenBits litLen distLen t).length = code t + extra t := by
+        simp only [tokenBits, code, extra]
+        split <;> simp only [List.length_append, length_natBits, length_codeword] <;> omega
+      rw [List.flatMap_cons, List.length_append, ih, ht]
+      simp only [List.map_cons, List.sum_cons]; omega
+  rw [bodyBits, List.length_append, length_codeword, h3, h2, h1]; omega
 
 /-! ## 動的ハフマンの表 -/
 
@@ -1174,6 +1236,27 @@ theorem plan_spec (p : Plan) (ts : Array Token) (h : planOk p ts = true) :
     rw [x1, x2]
     exact reads_pure _
 
+theorem length_tableBits (p : Plan) : (tableBits p).length = headerCost p := by
+  have h1 (q m : Nat) :
+      ((List.range' q m).flatMap fun i => natBits p.codeLen[codeOrder[i]!]! 3).length = 3 * m := by
+    induction m generalizing q with
+    | zero => rfl
+    | succ m ih =>
+      rw [List.range'_succ, List.flatMap_cons, List.length_append, length_natBits, ih]; omega
+  have h2 (l : List (Nat × Nat × Nat)) : (l.flatMap (runBits p.codeLen)).length
+      = (l.map fun r => p.codeLen[r.1]! + r.2.2).sum := by
+    induction l with
+    | nil => rfl
+    | cons r l ih =>
+      rw [List.flatMap_cons, List.length_append, ih, runBits, List.length_append,
+        length_codeword, length_natBits, List.map_cons, List.sum_cons]
+  have e : (fun (n : Nat) (r : Nat × Nat × Nat) => n + p.codeLen[r.1]! + r.2.2)
+      = fun n r => n + (p.codeLen[r.1]! + r.2.2) := by
+    funext n r; omega
+  unfold tableBits headerCost
+  rw [e, foldl_add]
+  simp only [List.length_append, length_natBits, h1, h2]
+
 /-! ## ブロックを書く -/
 
 theorem fixed_coded {out : ByteArray} {t : Token} (ht : TokenOk out t) :
@@ -1206,7 +1289,8 @@ theorem emits_fixed (limit : Nat) (last : Bool) (out : ByteArray) (ts : Array To
     (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
     Emits limit last w
       (writeBody (w.put last.toNat 1 |>.put 1 2) fixedLitLengths fixedDistLengths ts)
-      out (ts.toList.foldl expandToken out) := by
+      out (ts.toList.foldl expandToken out)
+      (3 + bodyCost fixedLitLengths fixedDistLengths ts) := by
   have hlast : last.toNat < 2 ^ 1 := by cases last <;> decide
   have h256 : symOk fixedLitLengths 256 = true := symOk_fixedLit 256 (by simp)
   have hc := valid_fixed_coded ts.toList out hv
@@ -1217,7 +1301,8 @@ theorem emits_fixed (limit : Nat) (last : Bool) (out : ByteArray) (ts : Array To
   have blk := huff_block limit last w.toBits.length 1 (Or.inl rfl) [] fixedLitLengths
     fixedDistLengths (reads_pure _) check_fixedLit check_fixedDist h256 out ts.toList hv hc hlim
   rw [List.append_nil] at blk
-  exact ⟨_, 1, c, blk, by simp only [List.length_append, length_natBits]; omega⟩
+  exact ⟨_, 1, c, blk, by simp only [List.length_append, length_natBits]; omega,
+    by simp only [List.length_append, length_natBits, length_bodyBits]; omega⟩
 
 /-- 動的ハフマンのブロック -/
 theorem emits_dynamic (limit : Nat) (last : Bool) (out : ByteArray) (ts : Array Token)
@@ -1226,7 +1311,8 @@ theorem emits_dynamic (limit : Nat) (last : Bool) (out : ByteArray) (ts : Array 
     (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
     Emits limit last w
       (writeBody (writeTables (w.put last.toNat 1 |>.put 2 2) p) p.litLen p.distLen ts)
-      out (ts.toList.foldl expandToken out) := by
+      out (ts.toList.foldl expandToken out)
+      (3 + (headerCost p + bodyCost p.litLen p.distLen ts)) := by
   have hlast : last.toNat < 2 ^ 1 := by cases last <;> decide
   obtain ⟨hwt, hrt, hcl, hcd, h256, hc⟩ := plan_spec p ts hp
   have a := put_writes hw last.toNat 1 hlast
@@ -1235,7 +1321,8 @@ theorem emits_dynamic (limit : Nat) (last : Bool) (out : ByteArray) (ts : Array 
   have d := c.trans (writeBody_writes hcl hcd h256 hv hc c.2.1 c.2.2.1)
   have blk := huff_block limit last w.toBits.length 2 (Or.inr rfl) (tableBits p) p.litLen p.distLen
     hrt hcl hcd h256 out ts.toList hv hc hlim
-  exact ⟨_, 1, d, blk, by simp only [List.length_append, length_natBits]; omega⟩
+  exact ⟨_, 1, d, blk, by simp only [List.length_append, length_natBits]; omega,
+    by simp only [List.length_append, length_natBits, length_tableBits, length_bodyBits]; omega⟩
 
 theorem writeBlock_emits (limit : Nat) (last : Bool) (data : ByteArray) (ts : Array Token)
     (from_ to_ : Nat) (hft : from_ ≤ to_) (ht : to_ ≤ data.size) (hlim : to_ ≤ limit)
@@ -1243,20 +1330,26 @@ theorem writeBlock_emits (limit : Nat) (last : Bool) (data : ByteArray) (ts : Ar
     (hexp : ts.toList.foldl expandToken (data.extract 0 from_) = data.extract 0 to_)
     (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
     Emits limit last w (writeBlock w data ts from_ to_ last.toNat)
-      (data.extract 0 from_) (data.extract 0 to_) := by
+      (data.extract 0 from_) (data.extract 0 to_)
+      (8 * (to_ - from_) + 43 * ((to_ - from_) / 65535 + 1)) := by
   have hsize : (ts.toList.foldl expandToken (data.extract 0 from_)).size ≤ limit := by
     rw [hexp, ByteArray.size_extract]; omega
+  have stored := (writeStored_emits limit last data from_ to_ hft ht hlim w hw hn).mono
+    (b' := 8 * (to_ - from_) + 43 * ((to_ - from_) / 65535 + 1)) (by omega)
   unfold writeBlock
   dsimp only
   split
-  · exact writeStored_emits limit last data from_ to_ hft ht hlim w hw hn
-  · split
+  · exact stored
+  · rename_i h1
+    split
     · rename_i hcond
-      rw [Bool.and_eq_true] at hcond
+      rw [Bool.and_eq_true, decide_eq_true_eq] at hcond
       rw [← hexp]
-      exact emits_dynamic limit last _ ts _ hcond.2 hv hsize w hw hn
-    · rw [← hexp]
-      exact emits_fixed limit last _ ts hv hsize w hw hn
+      exact (emits_dynamic limit last _ ts _ hcond.2 hv hsize w hw hn).mono (by omega)
+    · split
+      · exact stored
+      · rw [← hexp]
+        exact (emits_fixed limit last _ ts hv hsize w hw hn).mono (by omega)
 
 /-! ## ブロックの列 -/
 
@@ -1306,7 +1399,9 @@ theorem deflateBlocks_emits (limit : Nat) (data : ByteArray) (hlim : data.size �
     (hv : Valid (data.extract 0 from_) (tokens.toList.drop start))
     (hexp : (tokens.toList.drop start).foldl expandToken (data.extract 0 from_) = data)
     (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
-    Emits limit true w (deflateBlocks data tokens start from_ w) (data.extract 0 from_) data := by
+    Emits limit true w (deflateBlocks data tokens start from_ w) (data.extract 0 from_) data
+      (8 * (data.size - from_)
+        + 43 * ((data.size - from_) / 65535 + (tokens.size - start) / blockTokens + 1)) := by
   induction h : tokens.size - start using Nat.strongRecOn generalizing start from_ w with
   | ind d ih =>
     -- このブロックと残りを、トークンのリストの上で表す
@@ -1348,13 +1443,22 @@ theorem deflateBlocks_emits (limit : Nat) (data : ByteArray) (hlim : data.size �
       have := writeBlock_emits limit true data (tokens.extract start (start + blockTokens)) from_
         (from_ + ((ts.take blockTokens).map tokenSize).sum) (by omega) hle (by omega)
         (by rw [hchunkList]; exact hv'.1) (by rw [hchunkList]; exact hchunk) w hw hn
-      rwa [hend] at this
+      rw [hend] at this
+      refine this.mono ?_
+      generalize d / blockTokens = q
+      omega
     · rw [ite_eq_right hlast]
       have h1 := writeBlock_emits limit false data (tokens.extract start (start + blockTokens)) from_
         (from_ + ((ts.take blockTokens).map tokenSize).sum) (by omega) hle (by omega)
         (by rw [hchunkList]; exact hv'.1) (by rw [hchunkList]; exact hchunk) w hw hn
-      obtain ⟨l, k, a, b, c⟩ := h1
-      refine Emits.trans ⟨l, k, a, b, c⟩ ?_
+      obtain ⟨l, k, a, b, c, e⟩ := h1
+      have hq : d / blockTokens = (tokens.size - (start + blockTokens)) / blockTokens + 1 := by
+        rw [← h]; simp only [blockTokens] at hlast ⊢; omega
+      refine (Emits.trans (n2 := 8 * (data.size
+          - (from_ + ((ts.take blockTokens).map tokenSize).sum))
+          + 43 * ((data.size - (from_ + ((ts.take blockTokens).map tokenSize).sum)) / 65535
+            + (tokens.size - (start + blockTokens)) / blockTokens + 1))
+        ⟨l, k, a, b, c, e⟩ ?_).mono (by rw [hq]; omega)
       rw [hchunk, hrestList] at hv' hexp'
       exact ih (tokens.size - (start + blockTokens)) (by simp only [blockTokens] at hlast ⊢; omega)
         (start + blockTokens) _ hle hv'.2 hexp' _ a.2.1 a.2.2.1 rfl
@@ -1426,14 +1530,15 @@ theorem be32_pushBe32 (b : ByteArray) (v : UInt32) : be32 (pushBe32 b v) b.size 
   simpa [UInt32.toNat_shiftRight] using split_be32 v.toNat v.toNat_lt
 
 /-- zlib の枠。中身の DEFLATE がブロックとして展開できれば、全体が往復する -/
-theorem zlib_roundtrip (data : ByteArray) (limit : Nat) (w' : Writer)
-    (h : Emits limit true { out := ByteArray.empty.push 0x78 |>.push 0x9c } w' .empty data) :
+theorem zlib_roundtrip (data : ByteArray) (limit : Nat) (w' : Writer) {bound : Nat}
+    (h : Emits limit true { out := ByteArray.empty.push 0x78 |>.push 0x9c } w' .empty data
+      bound) :
     decompress (pushBe32 w'.align.out (adler32 data)) limit = .ok data := by
   let w0 : Writer := { out := ByteArray.empty.push 0x78 |>.push 0x9c }
   let w := w'.align
   let z := pushBe32 w.out (adler32 data)
   have hbits0 : w0.toBits = byteBits [0x78, 0x9c] := by rfl
-  obtain ⟨l, k, a, blk, hk⟩ := h
+  obtain ⟨l, k, a, blk, hk, _⟩ := h
   have al := align_writes a.2.1 a.2.2.1
   have all := a.trans al.1
   obtain ⟨pad, hpad, hpadEq⟩ : ∃ pad, pad < 8 ∧ (8 - w'.n) % 8 = pad :=
@@ -1519,6 +1624,53 @@ theorem decompress_compress (data : ByteArray) (limit : Nat) (hl : data.size ≤
     { out := ByteArray.empty.push 0x78 |>.push 0x9c } (Nat.two_pow_pos 0) (by decide)
   rw [e0] at this
   exact zlib_roundtrip data limit _ this
+
+theorem count_le_sum (ts : List Token) (out : ByteArray) (hv : Valid out ts) :
+    ts.length ≤ (ts.map tokenSize).sum := by
+  induction ts generalizing out with
+  | nil => simp
+  | cons t ts ih =>
+    have h1 : 1 ≤ tokenSize t := by
+      have := hv.1
+      unfold TokenOk at this
+      unfold tokenSize
+      split at this <;> rename_i h0
+      · rw [ite_eq_left h0]; omega
+      · rw [ite_eq_right h0]; omega
+    have h2 := ih _ hv.2
+    rw [List.length_cons, List.map_cons, List.sum_cons]; omega
+
+/-- `compress` の結果は、無圧縮で入れた大きさ（元の大きさ＋ブロックごとのヘッダ＋zlib の枠）を
+超えない。縮まないデータでも、数バイトずつしか増えない -/
+theorem compress_size_le (data : ByteArray) :
+    (compress data).size ≤ data.size + 6 * (data.size / 65535 + data.size / 16384 + 1) + 6 := by
+  have e0 : data.extract 0 0 = ByteArray.empty := by simp
+  have h := deflateBlocks_emits data.size data (Nat.le_refl _) (tokenize data) 0 0 (Nat.zero_le _)
+    (by rw [e0, List.drop_zero]; exact valid_tokenize data)
+    (by rw [e0, List.drop_zero]; exact foldl_tokenize data)
+    { out := ByteArray.empty.push 0x78 |>.push 0x9c } (Nat.two_pow_pos 0) (by decide)
+  obtain ⟨l, _, a, _, _, hb⟩ := h
+  have hcount : (tokenize data).size ≤ data.size := by
+    have h1 := count_le_sum _ _ (valid_tokenize data)
+    have h2 := congrArg ByteArray.size (foldl_tokenize data)
+    rw [foldl_size, ByteArray.size_empty] at h2
+    rw [Array.length_toList] at h1
+    omega
+  have al := align_writes a.2.1 a.2.2.1
+  have all := a.trans al.1
+  unfold compress
+  dsimp only
+  generalize hw : deflateBlocks data (tokenize data) 0 0
+    { out := ByteArray.empty.push 0x78 |>.push 0x9c } = w' at all al ⊢
+  have hlen := congrArg List.length all.1
+  have h16 : ({ out := ByteArray.empty.push 0x78 |>.push 0x9c } : Writer).toBits.length = 16 := rfl
+  have hn : w'.align.toBits.length = 8 * w'.align.out.size := by
+    rw [Writer.toBits, al.2, List.length_append, length_byteBits, length_natBits]; rfl
+  have hsize : (pushBe32 w'.align.out (adler32 data)).size = w'.align.out.size + 4 := by
+    simp [pushBe32, ByteArray.size_push]
+  rw [hn, List.length_append, List.length_append, length_natBits, h16] at hlen
+  simp only [blockTokens, Nat.sub_zero] at hb
+  omega
 
 /-- 固定ハフマンで圧縮したものを展開すると、元のデータに戻る -/
 theorem decompress_compressFixed (data : ByteArray) (limit : Nat) (hl : data.size ≤ limit) :
