@@ -1,0 +1,3 @@
+# 生成した動画は入れない。make_video.py と make_lt.py で作り直せる
+*.mp4
+__pycache__/
