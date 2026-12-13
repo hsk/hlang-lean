@@ -4,21 +4,18 @@ import Hlang.Zlib
 `Hlang.Zlib` の性質の証明。
 
 1. ビット列: 書いた値は、同じ幅で読むと戻る（`readAll_writeAll`）
-2. 固定ハフマン符号: 符号語の後ろに何が続いても、元のシンボルが復号される（`decode_fixedLit` など）。
-   そこからプレフィックス性が従う（`fixedLit_prefix_free`）
+2. ハフマン符号: 検査 `codeOk` を通った表では、符号語の後ろに何が続いても元の記号が復号される。
+   固定ハフマンの表は検査を通る。プレフィックス性もそこから従う
 3. LZ77: `tokenize` の結果を展開すると元のデータに戻る（`expand_tokenize`）
+4. 全体の往復: `decompress_compress` と `decompress_compressFixed`
 
-4. 固定ハフマンだけで圧縮したものは、展開すると元に戻る（`decompress_compressFixed`）
-
-ブロックの方式を選ぶ `compress` の往復は、まだ示していない。
+`compress` は、動的ハフマンの表を実行時に `planOk` で検査し、不合格なら固定ハフマンを使う。
+そのため、符号長を作る処理（`codeLengths`）の正しさは、ここでは示していない。
 -/
 
 namespace Hlang.Zlib
 
 /-! ## ビット列 -/
-
-/-- `v` の下位 `n` ビットを、下位から順に並べる -/
-def natBits (v n : Nat) : List Bool := (List.range n).map v.testBit
 
 def byteBits (l : List UInt8) : List Bool := l.flatMap fun b => natBits b.toNat 8
 
@@ -225,17 +222,7 @@ theorem readAll_writeAll (items : List (Nat × Nat)) (hv : ∀ x ∈ items, x.1 
   rw [h1, toBits_empty, List.nil_append] at this
   exact this
 
-/-! ## 固定ハフマン符号 -/
-
-/-- `Huff.walk` を、ビットのリストの上で動かしたもの -/
-def pureWalk (h : Huff) : (fuel len code first index : Nat) → List Bool → Option (Nat × List Bool)
-  | 0, _, _, _, _, _ => none
-  | _ + 1, _, _, _, _, [] => none
-  | fuel + 1, len, code, first, index, b :: l =>
-    let code := code ||| b.toNat
-    let n := h.count[len]!
-    if code < first + n then some (h.symbol[index + code - first]!, l)
-    else pureWalk h fuel (len + 1) (code <<< 1) ((first + n) <<< 1) (index + n) l
+/-! ## ハフマン符号 -/
 
 theorem walk_spec (h : Huff) (fuel len code first index : Nat) (l rest ext : List Bool) (sym : Nat)
     (s : Bits) (hp : pureWalk h fuel len code first index l = some (sym, rest))
@@ -277,28 +264,52 @@ def Reads {α} (m : M α) (l : List Bool) (a : α) : Prop :=
   ∀ (s : Bits) (ext : List Bool), At s (l ++ ext) →
     m s = .ok (a, { s with pos := s.pos + l.length }) ∧ At { s with pos := s.pos + l.length } ext
 
-/-- シンボル `s` の符号語。送る順に並べる -/
+/-- 記号 `s` の符号語。送る順に並べる -/
 def codeword (lengths : Array Nat) (s : Nat) : List Bool :=
   natBits (canonical lengths)[s]! lengths[s]!
 
-/-- 全シンボルについて、符号語がそのシンボルに復号されるかを調べる -/
-def checkCode (lengths : Array Nat) : Bool :=
-  let h := Huff.build lengths
-  let codes := canonical lengths
-  (List.range lengths.size).all fun s =>
-    pureWalk h 15 1 0 0 0 (natBits codes[s]! lengths[s]!) == some (s, [])
+theorem symOk_spec {lengths : Array Nat} {s : Nat} (h : symOk lengths s = true) :
+    s < lengths.size ∧ 0 < lengths[s]! := by
+  simpa [symOk] using h
 
-theorem decode_of_check {lengths : Array Nat} (hc : checkCode lengths = true)
-    (sym : Nat) (hs : sym < lengths.size) :
+theorem codeOk_spec {lengths : Array Nat} (hc : codeOk lengths = true) {s : Nat}
+    (hs : symOk lengths s = true) :
+    (canonical lengths)[s]! < 2 ^ lengths[s]! ∧
+    pureWalk (Huff.build lengths) 15 1 0 0 0 (codeword lengths s) = some (s, []) := by
+  obtain ⟨h1, h2⟩ := symOk_spec hs
+  have := List.all_eq_true.mp hc s (List.mem_range.mpr h1)
+  rw [Bool.or_eq_true] at this
+  rcases this with h | h
+  · have : lengths[s]! = 0 := by simpa using h
+    omega
+  · rw [Bool.and_eq_true] at h
+    exact ⟨of_decide_eq_true h.1, by simpa [codeword] using h.2⟩
+
+/-- 検査を通った表では、後ろに何が続いても元の記号に復号される -/
+theorem decode_of_ok {lengths : Array Nat} (hc : codeOk lengths = true) {sym : Nat}
+    (hs : symOk lengths sym = true) :
     Reads (Huff.build lengths).decode (codeword lengths sym) sym := by
   intro st ext ha
-  have := List.all_eq_true.mp hc sym (List.mem_range.mpr hs)
   obtain ⟨h1, _, h3⟩ := walk_spec _ _ _ _ _ _ (codeword lengths sym) [] ext sym st
-    (by simpa [codeword] using this) ha
+    (codeOk_spec hc hs).2 ha
   exact ⟨by simpa [Huff.decode] using h1, by simpa using h3⟩
 
-theorem prefix_free_of_check {lengths : Array Nat} (hc : checkCode lengths = true)
-    (s t : Nat) (hs : s < lengths.size) (ht : t < lengths.size)
+theorem check_fixedLit : codeOk fixedLitLengths = true := by native_decide
+theorem check_fixedDist : codeOk fixedDistLengths = true := by native_decide
+
+theorem symOk_fixedLit : ∀ s ∈ List.range 288, symOk fixedLitLengths s = true := by native_decide
+theorem symOk_fixedDist : ∀ s ∈ List.range 30, symOk fixedDistLengths s = true := by native_decide
+
+theorem decode_fixedLit (sym : Nat) (hs : sym < 288) :
+    Reads (Huff.build fixedLitLengths).decode (codeword fixedLitLengths sym) sym :=
+  decode_of_ok check_fixedLit (symOk_fixedLit sym (List.mem_range.mpr hs))
+
+theorem decode_fixedDist (sym : Nat) (hs : sym < 30) :
+    Reads (Huff.build fixedDistLengths).decode (codeword fixedDistLengths sym) sym :=
+  decode_of_ok check_fixedDist (symOk_fixedDist sym (List.mem_range.mpr hs))
+
+theorem prefix_free_of_ok {lengths : Array Nat} (hc : codeOk lengths = true) (s t : Nat)
+    (hs : symOk lengths s = true) (ht : symOk lengths t = true)
     (hp : codeword lengths s <+: codeword lengths t) : s = t := by
   obtain ⟨u, hu⟩ := hp
   -- 符号語 t をそのまま並べたバイト列を読む
@@ -314,29 +325,17 @@ theorem prefix_free_of_check {lengths : Array Nat} (hc : checkCode lengths = tru
   let st : Bits := { data := (writeAll { out := .empty } items).align.out }
   have hat : At st (codeword lengths t) := by
     simpa [st, items, At, codeword, natBits_mod] using ha
-  have d1 := (decode_of_check hc t ht st [] (by simpa using hat)).1
-  have d2 := (decode_of_check hc s hs st u (by rwa [hu])).1
+  have d1 := (decode_of_ok hc ht st [] (by simpa using hat)).1
+  have d2 := (decode_of_ok hc hs st u (by rwa [hu])).1
   rw [d1] at d2
   injection d2 with d2
   injection d2 with d2 _
   exact d2.symm
 
-theorem check_fixedLit : checkCode fixedLitLengths = true := by native_decide
-theorem check_fixedDist : checkCode fixedDistLengths = true := by native_decide
-
-/-- 固定ハフマンのリテラル／長さ符号は、後ろに何が続いても元のシンボルに復号される -/
-theorem decode_fixedLit (sym : Nat) (hs : sym < 288) :
-    Reads (Huff.build fixedLitLengths).decode (codeword fixedLitLengths sym) sym :=
-  decode_of_check check_fixedLit sym (by simpa [fixedLitLengths] using hs)
-
-theorem decode_fixedDist (sym : Nat) (hs : sym < 30) :
-    Reads (Huff.build fixedDistLengths).decode (codeword fixedDistLengths sym) sym :=
-  decode_of_check check_fixedDist sym (by simpa [fixedDistLengths] using hs)
-
 theorem fixedLit_prefix_free (s t : Nat) (hs : s < 288) (ht : t < 288)
     (hp : codeword fixedLitLengths s <+: codeword fixedLitLengths t) : s = t :=
-  prefix_free_of_check check_fixedLit s t (by simpa [fixedLitLengths] using hs)
-    (by simpa [fixedLitLengths] using ht) hp
+  prefix_free_of_ok check_fixedLit s t (symOk_fixedLit s (List.mem_range.mpr hs))
+    (symOk_fixedLit t (List.mem_range.mpr ht)) hp
 
 /-! ## LZ77 -/
 
@@ -516,7 +515,7 @@ theorem expand_tokenize (data : ByteArray) : expand (tokenize data) = data := by
 theorem valid_tokenize (data : ByteArray) : Valid .empty (tokenize data).toList :=
   (tokenize_inv data).2.2
 
-/-! ## 固定ハフマンでの全体の往復 -/
+/-! ## 読み書きの組み立て -/
 
 theorem reads_pure {α} (a : α) : Reads (pure a : M α) [] a := by
   intro s ext h
@@ -540,97 +539,51 @@ theorem reads_bits (v n : Nat) (hv : v < 2 ^ n) : Reads (bits n) (natBits v n) v
   rw [Nat.mod_eq_of_lt hv] at this
   simpa using this
 
-theorem reads_bit_one : Reads bit (natBits 1 1) 1 := by
+theorem reads_bit (v : Nat) (hv : v < 2) : Reads bit (natBits v 1) v := by
   intro s ext h
-  have e : natBits 1 1 = [true] := by decide
+  have e : natBits v 1 = [v.testBit 0] := by simp [natBits]
+  have ev : (v.testBit 0).toNat = v := by rw [Nat.toNat_testBit]; omega
   rw [e] at h ⊢
-  exact bit_spec h
+  have := bit_spec h
+  rw [ev] at this
+  exact this
 
-/-! ### 表の有限チェック -/
+/-- 読み出し位置が `p` のときの `Reads`。バイト境界まで飛ばす処理は位置による -/
+def ReadsAt {α} (p : Nat) (m : M α) (l : List Bool) (a : α) : Prop :=
+  ∀ (s : Bits) (ext : List Bool), s.pos = p → At s (l ++ ext) →
+    m s = .ok (a, { s with pos := p + l.length }) ∧ At { s with pos := p + l.length } ext
 
-theorem canonical_lit_lt :
-    ∀ s ∈ List.range 288, (canonical fixedLitLengths)[s]! < 2 ^ fixedLitLengths[s]!
-      ∧ 0 < fixedLitLengths[s]! := by native_decide
+theorem Reads.readsAt {α} {m : M α} {l : List Bool} {a : α} (h : Reads m l a) (p : Nat) :
+    ReadsAt p m l a := by
+  intro s ext hp ha
+  subst hp
+  exact h s ext ha
 
-theorem canonical_dist_lt :
-    ∀ d ∈ List.range 30, (canonical fixedDistLengths)[d]! < 2 ^ fixedDistLengths[d]! := by
-  native_decide
+theorem readsAt_bind {α β} {m : M α} {f : α → M β} {p : Nat} {l l' : List Bool} {a : α} {b : β}
+    (h1 : ReadsAt p m l a) (h2 : ReadsAt (p + l.length) (f a) l' b) :
+    ReadsAt p (m >>= f) (l ++ l') b := by
+  intro s ext hp h
+  rw [List.append_assoc] at h
+  obtain ⟨e1, r1⟩ := h1 s _ hp h
+  obtain ⟨e2, r2⟩ := h2 _ ext rfl r1
+  have hl : p + l.length + l'.length = p + (l ++ l').length := by
+    rw [List.length_append, Nat.add_assoc]
+  rw [hl] at e2 r2
+  refine ⟨?_, r2⟩
+  simp only [bind, StateT.bind, Except.bind, e1, e2]
 
-theorem lenCode_ok : ∀ len ∈ List.range' 3 256,
-    codeFor lenBase len < 29 ∧ lenBase[codeFor lenBase len]! ≤ len ∧
-    len - lenBase[codeFor lenBase len]! < 2 ^ lenExtra[codeFor lenBase len]! := by native_decide
+/-! ## 書き込みの組み立て -/
 
-theorem distCode_ok : ∀ back ∈ List.range' 1 32768,
-    codeFor distBase back < 30 ∧ distBase[codeFor distBase back]! ≤ back ∧
-    back - distBase[codeFor distBase back]! < 2 ^ distExtra[codeFor distBase back]! := by
-  native_decide
+/-- `w` から `w'` までに、ビット列 `l` を書いた -/
+def Writes (w w' : Writer) (l : List Bool) : Prop :=
+  w'.toBits = w.toBits ++ l ∧ w'.Ok ∧ w'.n < 8 ∧ w.out.data.toList <+: w'.out.data.toList
 
-/-! ### 書き出されるビット列 -/
+theorem Writes.refl {w : Writer} (hw : w.Ok) (hn : w.n < 8) : Writes w w [] :=
+  ⟨by simp, hw, hn, List.prefix_rfl⟩
 
-/-- トークン 1 つぶんのビット列 -/
-def tokenBits (t : Token) : List Bool :=
-  if t.back = 0 then codeword fixedLitLengths t.len
-  else
-    codeword fixedLitLengths (257 + codeFor lenBase t.len)
-      ++ natBits (t.len - lenBase[codeFor lenBase t.len]!) lenExtra[codeFor lenBase t.len]!
-      ++ codeword fixedDistLengths (codeFor distBase t.back)
-      ++ natBits (t.back - distBase[codeFor distBase t.back]!) distExtra[codeFor distBase t.back]!
-
-theorem put_lit (w : Writer) (hw : w.Ok) (s : Nat) (hs : s < 288) :
-    let w' := w.put (canonical fixedLitLengths)[s]! fixedLitLengths[s]!
-    w'.toBits = w.toBits ++ codeword fixedLitLengths s ∧ w'.Ok ∧ w'.n < 8 := by
-  obtain ⟨h1, h2, h3⟩ := put_spec w _ _ hw (canonical_lit_lt s (List.mem_range.mpr hs)).1
-  exact ⟨h1, h2, by omega⟩
-
-theorem writeToken_spec (w : Writer) (hw : w.Ok) (out : ByteArray) (t : Token)
-    (ht : TokenOk out t) :
-    let w' := writeToken (canonical fixedLitLengths) fixedLitLengths
-      (canonical fixedDistLengths) fixedDistLengths w t
-    w'.toBits = w.toBits ++ tokenBits t ∧ w'.Ok ∧ w'.n < 8 := by
-  unfold writeToken tokenBits
-  unfold TokenOk at ht
-  by_cases h0 : t.back = 0
-  · rw [ite_eq_left h0] at ht
-    simp only [ite_eq_left h0]
-    exact put_lit w hw t.len (by omega)
-  · rw [ite_eq_right h0] at ht
-    simp only [ite_eq_right h0]
-    obtain ⟨l1, l2, l3⟩ := lenCode_ok t.len (by rw [List.mem_range'_1]; omega)
-    obtain ⟨d1, d2, d3⟩ := distCode_ok t.back (by rw [List.mem_range'_1]; omega)
-    obtain ⟨a1, a2, _⟩ := put_lit w hw (257 + codeFor lenBase t.len) (by omega)
-    obtain ⟨b1, b2, _⟩ := put_spec _ _ _ a2 l3
-    obtain ⟨c1, c2, _⟩ := put_spec _ _ _ b2 (canonical_dist_lt _ (List.mem_range.mpr d1))
-    obtain ⟨e1, e2, e3⟩ := put_spec _ _ _ c2 d3
-    refine ⟨?_, e2, by omega⟩
-    rw [e1, c1, b1, a1]
-    simp only [codeword, List.append_assoc]
-
-theorem writeTokens_spec (ts : List Token) (w : Writer) (out : ByteArray) (hw : w.Ok)
-    (hn : w.n < 8) (hv : Valid out ts) :
-    let w' := ts.foldl (writeToken (canonical fixedLitLengths) fixedLitLengths
-      (canonical fixedDistLengths) fixedDistLengths) w
-    w'.toBits = w.toBits ++ ts.flatMap tokenBits ∧ w'.Ok ∧ w'.n < 8 := by
-  induction ts generalizing w out with
-  | nil => simp [hw, hn]
-  | cons t ts ih =>
-    obtain ⟨h1, h2, h3⟩ := writeToken_spec w hw out t hv.1
-    obtain ⟨i1, i2, i3⟩ := ih _ _ h2 h3 hv.2
-    refine ⟨?_, i2, i3⟩
-    rw [List.foldl_cons, i1, h1, List.flatMap_cons, List.append_assoc]
-
-theorem align_bits (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
-    ∃ pad, pad < 8 ∧ dataBits w.align.out = w.toBits ++ natBits 0 pad := by
-  unfold Writer.align
-  by_cases h : w.n = 0
-  · exact ⟨0, by omega, by simp [h, Writer.toBits, dataBits, natBits]⟩
-  · rw [ite_eq_right (by simpa using h)]
-    obtain ⟨h1, _, h3⟩ := put_spec w 0 (8 - w.n) hw (Nat.two_pow_pos _)
-    have h0 : (w.put 0 (8 - w.n)).n = 0 := by omega
-    refine ⟨8 - w.n, by omega, ?_⟩
-    rw [← h1]
-    simp [Writer.toBits, dataBits, h0, natBits]
-
-/-! ### 先頭の 2 バイトは書き換わらない -/
+theorem Writes.trans {a b c : Writer} {l l' : List Bool} (h : Writes a b l) (h' : Writes b c l') :
+    Writes a c (l ++ l') :=
+  ⟨by rw [h'.1, h.1, List.append_assoc], h'.2.1, h'.2.2.1, h.2.2.2.trans h'.2.2.2⟩
 
 theorem drain_prefix (out : ByteArray) (acc n : Nat) :
     out.data.toList <+: (Writer.drain out acc n).out.data.toList := by
@@ -642,154 +595,31 @@ theorem drain_prefix (out : ByteArray) (acc n : Nat) :
     rw [Writer.drain, ite_eq_right h8]
     exact List.prefix_rfl
 
-theorem put_prefix (w : Writer) (v len : Nat) :
-    w.out.data.toList <+: (w.put v len).out.data.toList := drain_prefix _ _ _
+theorem put_writes {w : Writer} (hw : w.Ok) (v len : Nat) (hv : v < 2 ^ len) :
+    Writes w (w.put v len) (natBits v len) := by
+  obtain ⟨h1, h2, h3⟩ := put_spec w v len hw hv
+  exact ⟨h1, h2, by omega, drain_prefix _ _ _⟩
 
-theorem writeToken_prefix (a b c d : Array Nat) (w : Writer) (t : Token) :
-    w.out.data.toList <+: (writeToken a b c d w t).out.data.toList := by
-  unfold writeToken
-  split
-  · exact put_prefix _ _ _
-  · exact (put_prefix _ _ _).trans <| (put_prefix _ _ _).trans <|
-      (put_prefix _ _ _).trans (put_prefix _ _ _)
+theorem foldl_writes {α} (f : Writer → α → Writer) (g : α → List Bool) (xs : List α)
+    (h : ∀ x ∈ xs, ∀ w : Writer, w.Ok → w.n < 8 → Writes w (f w x) (g x))
+    (w : Writer) (hw : w.Ok) (hn : w.n < 8) : Writes w (xs.foldl f w) (xs.flatMap g) := by
+  induction xs generalizing w with
+  | nil => exact Writes.refl hw hn
+  | cons x xs ih =>
+    have h1 := h x (by simp) w hw hn
+    exact h1.trans (ih (fun y hy => h y (by simp [hy])) _ h1.2.1 h1.2.2.1)
 
-theorem writeTokens_prefix (a b c d : Array Nat) (ts : List Token) (w : Writer) :
-    w.out.data.toList <+: (ts.foldl (writeToken a b c d) w).out.data.toList := by
-  induction ts generalizing w with
-  | nil => exact List.prefix_rfl
-  | cons t ts ih => exact (writeToken_prefix a b c d w t).trans (ih _)
-
-theorem deflateFixed_prefix (w : Writer) (data : ByteArray) :
-    w.out.data.toList <+: (deflateFixed w data).out.data.toList := by
-  have align_prefix (w : Writer) : w.out.data.toList <+: w.align.out.data.toList := by
-    unfold Writer.align
-    split
-    · exact List.prefix_rfl
-    · exact put_prefix _ _ _
-  unfold deflateFixed
-  exact (put_prefix _ _ _).trans <| (put_prefix _ _ _).trans <|
-    (writeTokens_prefix _ _ _ _ _ _).trans <| (put_prefix _ _ _).trans (align_prefix _)
-
-/-- 固定ハフマンのブロック全体のビット列 -/
-def blockBits (data : ByteArray) : List Bool :=
-  natBits 1 1 ++ natBits 1 2 ++
-    ((tokenize data).toList.flatMap tokenBits ++ codeword fixedLitLengths 256)
-
-theorem deflateFixed_bits (w : Writer) (data : ByteArray) (hw : w.Ok) :
-    ∃ pad, pad < 8 ∧
-      dataBits (deflateFixed w data).out = w.toBits ++ blockBits data ++ natBits 0 pad := by
-  obtain ⟨a1, a2, _⟩ := put_spec w 1 1 hw (by decide)
-  obtain ⟨b1, b2, b3⟩ := put_spec _ 1 2 a2 (by decide)
-  obtain ⟨c1, c2, c3⟩ := writeTokens_spec _ _ _ b2 (by omega) (valid_tokenize data)
-  obtain ⟨d1, d2, d3⟩ := put_lit _ c2 256 (by decide)
-  obtain ⟨pad, hp, e⟩ := align_bits _ d2 d3
-  refine ⟨pad, hp, ?_⟩
-  unfold deflateFixed
-  dsimp only
-  rw [e, d1, c1, b1, a1]
-  simp only [blockBits, List.append_assoc]
-
-/-! ### 展開側 -/
-
-theorem copyBack_size (out : ByteArray) (back len : Nat) :
-    (copyBack out back len).size = out.size + len := by
-  induction len generalizing out with
-  | zero => rfl
-  | succ len ih => rw [copyBack, ih, ByteArray.size_push]; omega
-
-theorem expandToken_size_le (out : ByteArray) (t : Token) :
-    out.size ≤ (expandToken out t).size := by
-  unfold expandToken
-  split
-  · rw [ByteArray.size_push]; omega
-  · rw [copyBack_size]; omega
-
-theorem foldl_size_le (ts : List Token) (out : ByteArray) :
-    out.size ≤ (ts.foldl expandToken out).size := by
-  induction ts generalizing out with
-  | nil => exact Nat.le_refl _
-  | cons t ts ih => exact Nat.le_trans (expandToken_size_le out t) (ih _)
-
-theorem codes_end (limit fuel : Nat) (out : ByteArray) :
-    Reads (inflateCodes (Huff.build fixedLitLengths) (Huff.build fixedDistLengths) limit
-      (fuel + 1) out) (codeword fixedLitLengths 256) out := by
-  rw [← List.append_nil (codeword _ _), inflateCodes]
-  refine reads_bind (decode_fixedLit 256 (by decide)) ?_
-  rw [ite_eq_right (by decide), ite_eq_left rfl]
-  exact reads_pure _
-
-theorem codes_step (limit fuel : Nat) (out result : ByteArray) (t : Token) (rest : List Bool)
-    (ht : TokenOk out t) (hlim : (expandToken out t).size ≤ limit)
-    (h : Reads (inflateCodes (Huff.build fixedLitLengths) (Huff.build fixedDistLengths) limit
-      fuel (expandToken out t)) rest result) :
-    Reads (inflateCodes (Huff.build fixedLitLengths) (Huff.build fixedDistLengths) limit
-      (fuel + 1) out) (tokenBits t ++ rest) result := by
-  unfold TokenOk at ht
-  unfold expandToken at h hlim
-  unfold tokenBits
-  rw [inflateCodes]
-  by_cases h0 : t.back = 0
-  · rw [ite_eq_left h0] at ht h hlim
-    rw [ite_eq_left h0]
-    rw [ByteArray.size_push] at hlim
-    refine reads_bind (decode_fixedLit t.len (by omega)) ?_
-    rw [ite_eq_left ht, ite_eq_right (by omega)]
-    exact h
-  · rw [ite_eq_right h0] at ht h hlim
-    rw [ite_eq_right h0]
-    rw [copyBack_size] at hlim
-    obtain ⟨l1, l2, l3⟩ := lenCode_ok t.len (by rw [List.mem_range'_1]; omega)
-    obtain ⟨d1, d2, d3⟩ := distCode_ok t.back (by rw [List.mem_range'_1]; omega)
-    have hl : lenBase.size = 29 := rfl
-    have hd : distBase.size = 30 := rfl
-    simp only [List.append_assoc]
-    refine reads_bind (decode_fixedLit (257 + codeFor lenBase t.len) (by omega)) ?_
-    have e : 257 + codeFor lenBase t.len - 257 = codeFor lenBase t.len := by omega
-    rw [ite_eq_right (by omega), ite_eq_right (by omega), e, ite_eq_right (by omega)]
-    refine reads_bind (reads_bits _ _ l3) ?_
-    refine reads_bind (decode_fixedDist _ d1) ?_
-    rw [ite_eq_right (by omega)]
-    refine reads_bind (reads_bits _ _ d3) ?_
-    have el : lenBase[codeFor lenBase t.len]! + (t.len - lenBase[codeFor lenBase t.len]!)
-        = t.len := by omega
-    have ed : distBase[codeFor distBase t.back]! + (t.back - distBase[codeFor distBase t.back]!)
-        = t.back := by omega
-    rw [el, ed, ite_eq_right (by omega), ite_eq_right (by omega)]
-    exact h
-
-theorem codes_spec (limit : Nat) (ts : List Token) (out : ByteArray) (fuel : Nat)
-    (hv : Valid out ts) (hf : ts.length < fuel)
-    (hlim : (ts.foldl expandToken out).size ≤ limit) :
-    Reads (inflateCodes (Huff.build fixedLitLengths) (Huff.build fixedDistLengths) limit fuel out)
-      (ts.flatMap tokenBits ++ codeword fixedLitLengths 256) (ts.foldl expandToken out) := by
-  induction ts generalizing out fuel with
-  | nil =>
-    obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by simp at hf; omega⟩
-    simp only [List.flatMap_nil, List.nil_append, List.foldl_nil]
-    exact codes_end limit f out
-  | cons t ts ih =>
-    obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
-    rw [List.flatMap_cons, List.append_assoc]
-    refine codes_step limit f out _ t _ hv.1 (Nat.le_trans (foldl_size_le ts _) hlim) ?_
-    exact ih _ f hv.2 (by simp at hf; omega) hlim
-
-theorem blocks_spec (data : ByteArray) (limit codeFuel fuel : Nat) (hl : data.size ≤ limit)
-    (hf : (tokenize data).toList.length < codeFuel) :
-    Reads (inflateBlocks limit codeFuel (fuel + 1) .empty) (blockBits data) data := by
-  have hfold : (tokenize data).toList.foldl expandToken .empty = data := by
-    rw [Array.foldl_toList]; exact expand_tokenize data
-  have hc := codes_spec limit _ .empty codeFuel (valid_tokenize data) hf (by rw [hfold]; exact hl)
-  rw [hfold] at hc
-  rw [blockBits, List.append_assoc, inflateBlocks]
-  refine reads_bind reads_bit_one (reads_bind (reads_bits 1 2 (by decide)) ?_)
-  rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left rfl, pure_bind,
-    ← List.append_nil (_ ++ codeword fixedLitLengths 256)]
-  refine reads_bind hc ?_
-  dsimp only
-  rw [ite_eq_left rfl]
-  exact reads_pure _
-
-/-! ### zlib の枠 -/
+theorem align_writes {w : Writer} (hw : w.Ok) (hn : w.n < 8) :
+    Writes w w.align (natBits 0 ((8 - w.n) % 8)) ∧ w.align.n = 0 := by
+  unfold Writer.align
+  by_cases h : w.n = 0
+  · have e : (8 - w.n) % 8 = 0 := by omega
+    rw [ite_eq_left (by simpa using h), e]
+    exact ⟨Writes.refl hw hn, h⟩
+  · have e : (8 - w.n) % 8 = 8 - w.n := by omega
+    rw [ite_eq_right (by simpa using h), e]
+    have h3 := (put_spec w 0 (8 - w.n) hw (Nat.two_pow_pos _)).2.2
+    exact ⟨put_writes hw 0 _ (Nat.two_pow_pos _), by omega⟩
 
 theorem length_byteBits (l : List UInt8) : (byteBits l).length = 8 * l.length := by
   induction l with
@@ -799,30 +629,737 @@ theorem length_byteBits (l : List UInt8) : (byteBits l).length = 8 * l.length :=
     rw [e, List.length_append, length_natBits, ih, List.length_cons]
     omega
 
-theorem length_tokenBits_pos (out : ByteArray) (t : Token) (ht : TokenOk out t) :
-    1 ≤ (tokenBits t).length := by
-  unfold TokenOk at ht
-  unfold tokenBits
-  by_cases h0 : t.back = 0
-  · rw [ite_eq_left h0] at ht ⊢
-    have := (canonical_lit_lt t.len (List.mem_range.mpr (by omega))).2
-    simp only [codeword, length_natBits]
-    omega
-  · rw [ite_eq_right h0] at ht ⊢
-    obtain ⟨l1, _, _⟩ := lenCode_ok t.len (by rw [List.mem_range'_1]; omega)
-    have := (canonical_lit_lt (257 + codeFor lenBase t.len) (List.mem_range.mpr (by omega))).2
-    simp only [codeword, List.length_append, length_natBits]
-    omega
+theorem toBits_mod {w : Writer} (hn : w.n < 8) : w.toBits.length % 8 = w.n := by
+  rw [Writer.toBits, List.length_append, length_byteBits, length_natBits]
+  omega
 
-theorem length_le_bits (ts : List Token) (out : ByteArray) (hv : Valid out ts) :
-    ts.length ≤ (ts.flatMap tokenBits).length := by
+/-! ## ハフマン符号のブロック -/
+
+theorem lenCode_ok : ∀ len ∈ List.range' 3 256,
+    codeFor lenBase len < 29 ∧ lenBase[codeFor lenBase len]! ≤ len ∧
+    len - lenBase[codeFor lenBase len]! < 2 ^ lenExtra[codeFor lenBase len]! := by native_decide
+
+theorem distCode_ok : ∀ back ∈ List.range' 1 32768,
+    codeFor distBase back < 30 ∧ distBase[codeFor distBase back]! ≤ back ∧
+    back - distBase[codeFor distBase back]! < 2 ^ distExtra[codeFor distBase back]! := by
+  native_decide
+
+/-- トークン 1 つぶんのビット列 -/
+def tokenBits (litLen distLen : Array Nat) (t : Token) : List Bool :=
+  if t.back = 0 then codeword litLen t.len
+  else
+    codeword litLen (257 + codeFor lenBase t.len)
+      ++ natBits (t.len - lenBase[codeFor lenBase t.len]!) lenExtra[codeFor lenBase t.len]!
+      ++ codeword distLen (codeFor distBase t.back)
+      ++ natBits (t.back - distBase[codeFor distBase t.back]!) distExtra[codeFor distBase t.back]!
+
+theorem put_code {lengths : Array Nat} (hc : codeOk lengths = true) {s : Nat}
+    (hs : symOk lengths s = true) {w : Writer} (hw : w.Ok) :
+    Writes w (w.put (canonical lengths)[s]! lengths[s]!) (codeword lengths s) :=
+  put_writes hw _ _ (codeOk_spec hc hs).1
+
+theorem writeToken_writes {litLen distLen : Array Nat} (hl : codeOk litLen = true)
+    (hd : codeOk distLen = true) {out : ByteArray} {t : Token} (ht : TokenOk out t)
+    (hc : tokenCoded litLen distLen t = true) {w : Writer} (hw : w.Ok) (hn : w.n < 8) :
+    Writes w (writeToken (canonical litLen) litLen (canonical distLen) distLen w t)
+      (tokenBits litLen distLen t) := by
+  unfold writeToken tokenBits
+  unfold tokenCoded at hc
+  unfold TokenOk at ht
+  by_cases h0 : t.back = 0
+  · rw [ite_eq_left h0] at hc
+    simp only [ite_eq_left h0]
+    exact put_code hl hc hw
+  · rw [ite_eq_right h0] at ht hc
+    rw [Bool.and_eq_true] at hc
+    simp only [ite_eq_right h0]
+    obtain ⟨_, _, l3⟩ := lenCode_ok t.len (by rw [List.mem_range'_1]; omega)
+    obtain ⟨_, _, d3⟩ := distCode_ok t.back (by rw [List.mem_range'_1]; omega)
+    have a := put_code hl hc.1 hw
+    have b := a.trans (put_writes a.2.1 _ _ l3)
+    have c := b.trans (put_code hd hc.2 b.2.1)
+    exact c.trans (put_writes c.2.1 _ _ d3)
+
+theorem writeTokens_writes {litLen distLen : Array Nat} (hl : codeOk litLen = true)
+    (hd : codeOk distLen = true) (ts : List Token) (out : ByteArray) (hv : Valid out ts)
+    (hc : ∀ t ∈ ts, tokenCoded litLen distLen t = true) (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
+    Writes w (ts.foldl (writeToken (canonical litLen) litLen (canonical distLen) distLen) w)
+      (ts.flatMap (tokenBits litLen distLen)) := by
+  induction ts generalizing w out with
+  | nil => exact Writes.refl hw hn
+  | cons t ts ih =>
+    have h1 := writeToken_writes hl hd hv.1 (hc t (by simp)) hw hn
+    exact h1.trans (ih _ hv.2 (fun x hx => hc x (by simp [hx])) _ h1.2.1 h1.2.2.1)
+
+/-- ブロックの中身（トークンと終端記号）のビット列 -/
+def bodyBits (litLen distLen : Array Nat) (ts : List Token) : List Bool :=
+  ts.flatMap (tokenBits litLen distLen) ++ codeword litLen 256
+
+theorem writeBody_writes {litLen distLen : Array Nat} (hl : codeOk litLen = true)
+    (hd : codeOk distLen = true) (h256 : symOk litLen 256 = true) {out : ByteArray}
+    {ts : Array Token} (hv : Valid out ts.toList)
+    (hc : ∀ t ∈ ts.toList, tokenCoded litLen distLen t = true)
+    {w : Writer} (hw : w.Ok) (hn : w.n < 8) :
+    Writes w (writeBody w litLen distLen ts) (bodyBits litLen distLen ts.toList) := by
+  have h1 := writeTokens_writes hl hd ts.toList out hv hc w hw hn
+  unfold writeBody
+  dsimp only
+  rw [← Array.foldl_toList]
+  exact h1.trans (put_code hl h256 h1.2.1)
+
+theorem copyBack_size (out : ByteArray) (back len : Nat) :
+    (copyBack out back len).size = out.size + len := by
+  induction len generalizing out with
+  | zero => rfl
+  | succ len ih => rw [copyBack, ih, ByteArray.size_push]; omega
+
+theorem expandToken_size (out : ByteArray) (t : Token) :
+    (expandToken out t).size = out.size + tokenSize t := by
+  unfold expandToken tokenSize
+  split
+  · rw [ByteArray.size_push]
+  · rw [copyBack_size]
+
+theorem foldl_size (ts : List Token) (out : ByteArray) :
+    (ts.foldl expandToken out).size = out.size + (ts.map tokenSize).sum := by
   induction ts generalizing out with
   | nil => simp
   | cons t ts ih =>
-    have := length_tokenBits_pos out t hv.1
-    have := ih _ hv.2
-    rw [List.flatMap_cons, List.length_append, List.length_cons]
+    rw [List.foldl_cons, ih, expandToken_size, List.map_cons, List.sum_cons]
     omega
+
+theorem codes_step {litLen distLen : Array Nat} (hl : codeOk litLen = true)
+    (hd : codeOk distLen = true) (limit fuel : Nat) (out result : ByteArray) (t : Token)
+    (rest : List Bool) (ht : TokenOk out t) (hc : tokenCoded litLen distLen t = true)
+    (hlim : (expandToken out t).size ≤ limit)
+    (h : Reads (inflateCodes (Huff.build litLen) (Huff.build distLen) limit fuel
+      (expandToken out t)) rest result) :
+    Reads (inflateCodes (Huff.build litLen) (Huff.build distLen) limit (fuel + 1) out)
+      (tokenBits litLen distLen t ++ rest) result := by
+  unfold TokenOk at ht
+  unfold tokenCoded at hc
+  unfold expandToken at h hlim
+  unfold tokenBits
+  rw [inflateCodes]
+  by_cases h0 : t.back = 0
+  · rw [ite_eq_left h0] at ht h hlim hc
+    rw [ite_eq_left h0]
+    rw [ByteArray.size_push] at hlim
+    refine reads_bind (decode_of_ok hl hc) ?_
+    rw [ite_eq_left ht, ite_eq_right (by omega)]
+    exact h
+  · rw [ite_eq_right h0] at ht h hlim hc
+    rw [ite_eq_right h0]
+    rw [Bool.and_eq_true] at hc
+    rw [copyBack_size] at hlim
+    obtain ⟨l1, l2, l3⟩ := lenCode_ok t.len (by rw [List.mem_range'_1]; omega)
+    obtain ⟨d1, d2, d3⟩ := distCode_ok t.back (by rw [List.mem_range'_1]; omega)
+    have hls : lenBase.size = 29 := rfl
+    have hds : distBase.size = 30 := rfl
+    simp only [List.append_assoc]
+    refine reads_bind (decode_of_ok hl hc.1) ?_
+    have e : 257 + codeFor lenBase t.len - 257 = codeFor lenBase t.len := by omega
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), e, ite_eq_right (by omega)]
+    refine reads_bind (reads_bits _ _ l3) ?_
+    refine reads_bind (decode_of_ok hd hc.2) ?_
+    rw [ite_eq_right (by omega)]
+    refine reads_bind (reads_bits _ _ d3) ?_
+    have el : lenBase[codeFor lenBase t.len]! + (t.len - lenBase[codeFor lenBase t.len]!)
+        = t.len := by omega
+    have ed : distBase[codeFor distBase t.back]! + (t.back - distBase[codeFor distBase t.back]!)
+        = t.back := by omega
+    rw [el, ed, ite_eq_right (by omega), ite_eq_right (by omega)]
+    exact h
+
+theorem codes_spec {litLen distLen : Array Nat} (hl : codeOk litLen = true)
+    (hd : codeOk distLen = true) (h256 : symOk litLen 256 = true) (limit : Nat) (ts : List Token)
+    (out : ByteArray) (fuel : Nat) (hv : Valid out ts)
+    (hc : ∀ t ∈ ts, tokenCoded litLen distLen t = true) (hf : ts.length < fuel)
+    (hlim : (ts.foldl expandToken out).size ≤ limit) :
+    Reads (inflateCodes (Huff.build litLen) (Huff.build distLen) limit fuel out)
+      (bodyBits litLen distLen ts) (ts.foldl expandToken out) := by
+  unfold bodyBits
+  induction ts generalizing out fuel with
+  | nil =>
+    obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by simp at hf; omega⟩
+    simp only [List.flatMap_nil, List.nil_append, List.foldl_nil]
+    rw [← List.append_nil (codeword _ _), inflateCodes]
+    refine reads_bind (decode_of_ok hl h256) ?_
+    rw [ite_eq_right (by decide), ite_eq_left rfl]
+    exact reads_pure _
+  | cons t ts ih =>
+    obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
+    rw [List.flatMap_cons, List.append_assoc]
+    have hsize : (expandToken out t).size ≤ limit := by
+      rw [List.foldl_cons, foldl_size] at hlim; omega
+    refine codes_step hl hd limit f out _ t _ hv.1 (hc t (by simp)) hsize ?_
+    exact ih _ f hv.2 (fun x hx => hc x (by simp [hx])) (by simp at hf; omega) hlim
+
+theorem length_le_body {litLen distLen : Array Nat} (ts : List Token)
+    (hc : ∀ t ∈ ts, tokenCoded litLen distLen t = true) :
+    ts.length ≤ (bodyBits litLen distLen ts).length := by
+  have : ts.length ≤ (ts.flatMap (tokenBits litLen distLen)).length := by
+    induction ts with
+    | nil => simp
+    | cons t ts ih =>
+      have h1 : 1 ≤ (tokenBits litLen distLen t).length := by
+        have h := hc t (by simp)
+        unfold tokenCoded at h
+        unfold tokenBits
+        split at h <;> rename_i h0
+        · rw [ite_eq_left h0]
+          have := (symOk_spec h).2
+          simp only [codeword, length_natBits]; omega
+        · rw [ite_eq_right h0]
+          rw [Bool.and_eq_true] at h
+          have := (symOk_spec h.1).2
+          simp only [codeword, List.length_append, length_natBits]; omega
+      have := ih (fun x hx => hc x (by simp [hx]))
+      rw [List.flatMap_cons, List.length_append, List.length_cons]
+      omega
+  rw [bodyBits, List.length_append]; omega
+
+/-! ## ブロックの連結 -/
+
+/-- 位置 `p` のビット列 `l` を読むと、展開済みが `out` から `out'` になる。
+`k` は消費するブロック数。`last` でなければ、続きのブロックを読む -/
+def Block (limit : Nat) (last : Bool) (p : Nat) (l : List Bool) (out out' : ByteArray)
+    (k : Nat) : Prop :=
+  ∀ (codeFuel fuel : Nat) (rest : List Bool) (res : ByteArray), l.length < codeFuel →
+    (if last then rest = [] ∧ res = out'
+      else ReadsAt (p + l.length) (inflateBlocks limit codeFuel fuel out') rest res) →
+    ReadsAt p (inflateBlocks limit codeFuel (fuel + k) out) (l ++ rest) res
+
+theorem Block.trans {limit : Nat} {last : Bool} {p k1 k2 : Nat} {l1 l2 : List Bool}
+    {o o1 o2 : ByteArray} (h1 : Block limit false p l1 o o1 k1)
+    (h2 : Block limit last (p + l1.length) l2 o1 o2 k2) :
+    Block limit last p (l1 ++ l2) o o2 (k1 + k2) := by
+  intro cf fuel rest res hl hk
+  rw [List.length_append] at hl
+  have e : fuel + (k1 + k2) = fuel + k2 + k1 := by omega
+  rw [e, List.append_assoc]
+  refine h1 cf (fuel + k2) (l2 ++ rest) res (by omega) ?_
+  show ReadsAt (p + l1.length) (inflateBlocks limit cf (fuel + k2) o1) (l2 ++ rest) res
+  refine h2 cf fuel rest res (by omega) ?_
+  cases last
+  · simpa [List.length_append, Nat.add_assoc] using hk
+  · exact hk
+
+/-- ハフマン符号のブロック。`header` は表の部分 -/
+theorem huff_block (limit : Nat) (last : Bool) (p type : Nat) (htype : type = 1 ∨ type = 2)
+    (header : List Bool) (litLen distLen : Array Nat)
+    (htables : Reads (if type = 1
+        then pure (Huff.build fixedLitLengths, Huff.build fixedDistLengths) else dynamicTables)
+      header (Huff.build litLen, Huff.build distLen))
+    (hl : codeOk litLen = true) (hd : codeOk distLen = true) (h256 : symOk litLen 256 = true)
+    (out : ByteArray) (ts : List Token) (hv : Valid out ts)
+    (hc : ∀ t ∈ ts, tokenCoded litLen distLen t = true)
+    (hlim : (ts.foldl expandToken out).size ≤ limit) :
+    Block limit last p (natBits last.toNat 1 ++ natBits type 2 ++ header ++ bodyBits litLen distLen ts)
+      out (ts.foldl expandToken out) 1 := by
+  intro cf fuel rest res hlen hk
+  have hf : ts.length < cf := by
+    have := length_le_body ts hc
+    simp only [List.length_append] at hlen
+    omega
+  have hbody := codes_spec hl hd h256 limit ts out cf hv hc hf hlim
+  have hlast : last.toNat < 2 := by cases last <;> decide
+  simp only [List.append_assoc] at hk ⊢
+  rw [inflateBlocks]
+  refine readsAt_bind ((reads_bit _ hlast).readsAt _) ?_
+  refine readsAt_bind ((reads_bits type 2 (by omega)).readsAt _) ?_
+  rw [ite_eq_right (by omega), ite_eq_right (by omega)]
+  have rest_spec : ReadsAt (p + (natBits last.toNat 1).length + (natBits type 2).length
+        + header.length)
+      (inflateCodes (Huff.build litLen) (Huff.build distLen) limit cf out >>= fun out' =>
+        if last.toNat = 1 then pure out' else inflateBlocks limit cf fuel out')
+      (bodyBits litLen distLen ts ++ rest) res := by
+    refine readsAt_bind (hbody.readsAt _) ?_
+    cases last
+    · simp only [Bool.toNat_false, Nat.zero_ne_one, ite_false]
+      refine (congrArg (fun a => ReadsAt a (inflateBlocks limit cf fuel (ts.foldl expandToken out))
+        rest res) ?_).mp hk
+      simp only [List.length_append, length_natBits]
+      omega
+    · obtain ⟨rfl, rfl⟩ := hk
+      exact (reads_pure _).readsAt _
+  rcases htype with rfl | rfl
+  · rw [ite_eq_left rfl] at htables ⊢
+    exact readsAt_bind (htables.readsAt _) rest_spec
+  · rw [ite_eq_right (by decide)] at htables ⊢
+    exact readsAt_bind (htables.readsAt _) rest_spec
+
+/-! ## 無圧縮ブロック -/
+
+theorem reads_readBytes (data : ByteArray) (p n : Nat) (h : p + n ≤ data.size) :
+    Reads (readBytes n (data.extract 0 p))
+      ((List.range' p n).flatMap fun i => natBits data[i]!.toNat 8) (data.extract 0 (p + n)) := by
+  induction n generalizing p with
+  | zero => exact reads_pure _
+  | succ n ih =>
+    rw [List.range'_succ, List.flatMap_cons, readBytes]
+    refine reads_bind (reads_bits _ 8 data[p]!.toNat_lt) ?_
+    have e : data[p]!.toNat.toUInt8 = data[p]! := by simp
+    rw [e, push_extract data p (by omega), show p + (n + 1) = p + 1 + n by omega]
+    exact ih (p + 1) (by omega)
+
+theorem readsAt_skipToByte (p : Nat) :
+    ReadsAt p skipToByte (natBits 0 ((8 - (p % 8)) % 8)) () := by
+  intro s ext hp ha
+  have e : (p + 7) / 8 * 8 = p + (natBits 0 ((8 - (p % 8)) % 8)).length := by
+    rw [length_natBits]; omega
+  refine ⟨?_, ?_⟩
+  · show Except.ok (_, ({ s with pos := (s.pos + 7) / 8 * 8 } : Bits)) = _
+    rw [hp, e]
+  · obtain ⟨t, ht⟩ := ha
+    refine ⟨t, ?_⟩
+    have := congrArg (List.drop (natBits 0 ((8 - (p % 8)) % 8)).length) ht
+    rw [List.append_assoc, List.drop_left] at this
+    rw [List.drop_drop, hp] at this
+    exact this
+
+/-- 無圧縮ブロック 1 つぶんの、ヘッダより後ろ -/
+def storedBits (data : ByteArray) (p n q : Nat) : List Bool :=
+  natBits 0 ((8 - (q % 8)) % 8) ++ natBits n 16 ++ natBits (65535 - n) 16 ++
+    (List.range' p n).flatMap fun i => natBits data[i]!.toNat 8
+
+theorem stored_block (limit : Nat) (last : Bool) (q p n : Nat) (data : ByteArray)
+    (hn : n ≤ 65535) (hp : p + n ≤ data.size) (hlim : p + n ≤ limit) :
+    Block limit last q (natBits last.toNat 1 ++ natBits 0 2 ++ storedBits data p n (q + 3))
+      (data.extract 0 p) (data.extract 0 (p + n)) 1 := by
+  intro cf fuel rest res _ hk
+  have hlast : last.toNat < 2 := by cases last <;> decide
+  have hsize : (data.extract 0 p).size = p := by simp [ByteArray.size_extract]; omega
+  unfold storedBits at hk ⊢
+  simp only [List.append_assoc] at hk ⊢
+  rw [inflateBlocks]
+  refine readsAt_bind ((reads_bit _ hlast).readsAt _) ?_
+  refine readsAt_bind ((reads_bits 0 2 (by decide)).readsAt _) ?_
+  rw [ite_eq_left rfl, inflateStored, bind_assoc]
+  have e3 : q + (natBits last.toNat 1).length + (natBits 0 2).length = q + 3 := by
+    simp only [length_natBits]
+  rw [e3]
+  refine readsAt_bind (readsAt_skipToByte (q + 3)) ?_
+  rw [bind_assoc]
+  refine readsAt_bind ((reads_bits n 16 (by omega)).readsAt _) ?_
+  rw [bind_assoc]
+  refine readsAt_bind ((reads_bits (65535 - n) 16 (by omega)).readsAt _) ?_
+  rw [ite_eq_right (by omega), ite_eq_right (by omega)]
+  refine readsAt_bind ((reads_readBytes data p n hp).readsAt _) ?_
+  cases last
+  · simp only [Bool.toNat_false, Nat.zero_ne_one, ite_false]
+    refine (congrArg (fun a => ReadsAt a (inflateBlocks limit cf fuel (data.extract 0 (p + n)))
+      rest res) ?_).mp hk
+    simp only [List.length_append, length_natBits]
+    omega
+  · obtain ⟨rfl, rfl⟩ := hk
+    exact (reads_pure _).readsAt _
+
+/-- 書いた内容を読むとブロックとして展開される -/
+def Emits (limit : Nat) (last : Bool) (w w' : Writer) (out out' : ByteArray) : Prop :=
+  ∃ l k, Writes w w' l ∧ Block limit last w.toBits.length l out out' k ∧ k ≤ l.length
+
+theorem Emits.trans {limit : Nat} {last : Bool} {w w1 w2 : Writer} {o o1 o2 : ByteArray}
+    (h1 : Emits limit false w w1 o o1) (h2 : Emits limit last w1 w2 o1 o2) :
+    Emits limit last w w2 o o2 := by
+  obtain ⟨l1, k1, a1, b1, c1⟩ := h1
+  obtain ⟨l2, k2, a2, b2, c2⟩ := h2
+  refine ⟨l1 ++ l2, k1 + k2, a1.trans a2, b1.trans ?_, by rw [List.length_append]; omega⟩
+  have e : w1.toBits.length = w.toBits.length + l1.length := by rw [a1.1, List.length_append]
+  rwa [e] at b2
+
+theorem writeBytes_eq (data : ByteArray) (p n : Nat) (w : Writer) :
+    writeBytes data p n w = (List.range' p n).foldl (fun w i => w.put data[i]!.toNat 8) w := by
+  induction n generalizing p w with
+  | zero => rfl
+  | succ n ih => rw [writeBytes, ih, List.range'_succ, List.foldl_cons]
+
+/-- 無圧縮ブロック 1 つを書く部分 -/
+theorem emits_stored_one (limit : Nat) (last : Bool) (data : ByteArray) (p n : Nat)
+    (hn : n ≤ 65535) (hp : p + n ≤ data.size) (hlim : p + n ≤ limit)
+    (w : Writer) (hw : w.Ok) (hwn : w.n < 8) :
+    Emits limit last w
+      (writeBytes data p n
+        ((w.put last.toNat 1 |>.put 0 2).align.put n 16 |>.put (65535 - n) 16))
+      (data.extract 0 p) (data.extract 0 (p + n)) := by
+  have hlast : last.toNat < 2 ^ 1 := by cases last <;> decide
+  have a := put_writes hw last.toNat 1 hlast
+  have b := a.trans (put_writes a.2.1 0 2 (by decide))
+  have c := b.trans (align_writes b.2.1 b.2.2.1).1
+  have d := c.trans (put_writes c.2.1 n 16 (by omega))
+  have e := d.trans (put_writes d.2.1 (65535 - n) 16 (by omega))
+  have f := e.trans (foldl_writes (fun w i => w.put data[i]!.toNat 8)
+    (fun i => natBits data[i]!.toNat 8) (List.range' p n)
+    (fun i _ w hw _ => put_writes hw _ 8 data[i]!.toNat_lt) _ e.2.1 e.2.2.1)
+  -- 揃える前の位置は、書き始めの 3 ビット後ろ
+  have hpos : (w.put last.toNat 1 |>.put 0 2).n = (w.toBits.length + 3) % 8 := by
+    have h1 := toBits_mod b.2.2.1
+    have h2 : (w.put last.toNat 1 |>.put 0 2).toBits.length = w.toBits.length + 3 := by
+      rw [b.1]; simp [List.length_append]
+    omega
+  rw [writeBytes_eq]
+  refine ⟨_, 1, f, ?_, by simp only [List.length_append, length_natBits]; omega⟩
+  have := stored_block limit last w.toBits.length p n data hn hp hlim
+  unfold storedBits at this
+  rw [← hpos] at this
+  simpa only [List.append_assoc] using this
+
+theorem writeStored_emits (limit : Nat) (last : Bool) (data : ByteArray) (p to_ : Nat)
+    (hp : p ≤ to_) (ht : to_ ≤ data.size) (hlim : to_ ≤ limit)
+    (w : Writer) (hw : w.Ok) (hwn : w.n < 8) :
+    Emits limit last w (writeStored data last.toNat p to_ w)
+      (data.extract 0 p) (data.extract 0 to_) := by
+  induction h : to_ - p using Nat.strongRecOn generalizing p w with
+  | ind d ih =>
+    rw [writeStored]
+    by_cases hmore : p + min 65535 (to_ - p) < to_
+    · rw [ite_eq_left hmore, ite_eq_right (show ¬ p + min 65535 (to_ - p) = to_ by omega)]
+      have h1 := emits_stored_one limit false data p (min 65535 (to_ - p)) (by omega) (by omega)
+        (by omega) w hw hwn
+      obtain ⟨l, k, a, b, c⟩ := h1
+      refine Emits.trans ⟨l, k, a, b, c⟩ ?_
+      exact ih (to_ - (p + min 65535 (to_ - p))) (by omega) _ (by omega) _ a.2.1 a.2.2.1 rfl
+    · have e : p + min 65535 (to_ - p) = to_ := by omega
+      rw [ite_eq_right hmore, ite_eq_left e]
+      have := emits_stored_one limit last data p (min 65535 (to_ - p)) (by omega) (by omega)
+        (by omega) w hw hwn
+      rwa [e] at this
+
+/-! ## 動的ハフマンの表 -/
+
+theorem reads_codeLengths (codeLen : Array Nat) (n i : Nat) (acc : Array Nat)
+    (h : ∀ j ∈ List.range' i n, codeLen[codeOrder[j]!]! < 8) :
+    Reads (readCodeLengths n i acc)
+      ((List.range' i n).flatMap fun j => natBits codeLen[codeOrder[j]!]! 3)
+      ((List.range' i n).foldl (fun a j => a.set! codeOrder[j]! codeLen[codeOrder[j]!]!) acc) := by
+  induction n generalizing i acc with
+  | zero => exact reads_pure _
+  | succ n ih =>
+    rw [List.range'_succ, List.flatMap_cons, List.foldl_cons, readCodeLengths]
+    refine reads_bind (reads_bits _ 3 (h i (by rw [List.range'_succ]; simp))) ?_
+    exact ih (i + 1) _ (fun j hj => h j (by rw [List.range'_succ]; exact List.mem_cons_of_mem _ hj))
+
+/-- (記号, 追加ビットの値, 追加ビット数) 1 つぶんのビット列 -/
+def runBits (codeLen : Array Nat) (r : Nat × Nat × Nat) : List Bool :=
+  codeword codeLen r.1 ++ natBits r.2.1 r.2.2
+
+theorem stepRun_size {acc next : Array Nat} {s v : Nat} (h : stepRun acc s v = some next) :
+    acc.size < next.size := by
+  unfold stepRun at h
+  repeat' split at h
+  all_goals
+    first
+      | contradiction
+      | (injection h with h; subst h
+         simp only [Array.size_push, Array.size_append, Array.size_replicate]; omega)
+
+theorem runs_spec {codeLen expected : Array Nat} (hc : codeOk codeLen = true)
+    (runs : List (Nat × Nat × Nat)) (acc : Array Nat)
+    (h : runsOk codeLen expected runs acc = true) :
+    (∀ fuel, runs.length ≤ fuel →
+      Reads (readLengths (Huff.build codeLen) expected.size fuel acc)
+        (runs.flatMap (runBits codeLen)) expected) ∧
+    acc.size + runs.length ≤ expected.size ∧
+    (∀ r ∈ runs, symOk codeLen r.1 = true ∧ r.2.1 < 2 ^ r.2.2) := by
+  induction runs generalizing acc with
+  | nil =>
+    have e : acc = expected := by simpa [runsOk] using h
+    subst e
+    refine ⟨fun fuel _ => ?_, by simp, by simp⟩
+    cases fuel with
+    | zero => exact reads_pure _
+    | succ fuel =>
+      rw [readLengths, ite_eq_right (Nat.lt_irrefl _)]
+      exact reads_pure _
+  | cons r rest ih =>
+    obtain ⟨s, v, n⟩ := r
+    rw [runsOk] at h
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    obtain ⟨⟨⟨⟨hsize, hsym⟩, hn⟩, hv⟩, hstep⟩ := h
+    split at hstep
+    · rename_i next hnext
+      obtain ⟨i1, i2, i3⟩ := ih next hstep
+      have hgrow := stepRun_size hnext
+      refine ⟨fun fuel hf => ?_, by simp only [List.length_cons]; omega, ?_⟩
+      · obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by simp at hf; omega⟩
+        rw [List.flatMap_cons, readLengths, ite_eq_left hsize]
+        unfold runBits
+        rw [List.append_assoc]
+        refine reads_bind (decode_of_ok hc hsym) ?_
+        subst hn
+        refine reads_bind (reads_bits _ _ hv) ?_
+        rw [hnext]
+        exact i1 f (by simp at hf; omega)
+      · intro x hx
+        rcases List.mem_cons.mp hx with rfl | hx
+        · exact ⟨hsym, hv⟩
+        · exact i3 x hx
+    · contradiction
+
+/-- 表の部分のビット列 -/
+def tableBits (p : Plan) : List Bool :=
+  natBits (p.litLen.size - 257) 5 ++ natBits (p.distLen.size - 1) 5 ++ natBits (p.ncode - 4) 4 ++
+    ((List.range' 0 p.ncode).flatMap fun i => natBits p.codeLen[codeOrder[i]!]! 3) ++
+    p.runs.flatMap (runBits p.codeLen)
+
+theorem writeRun_writes {codeLen : Array Nat} (hc : codeOk codeLen = true) {r : Nat × Nat × Nat}
+    (hs : symOk codeLen r.1 = true) (hv : r.2.1 < 2 ^ r.2.2) {w : Writer} (hw : w.Ok) :
+    Writes w (writeRun (canonical codeLen) codeLen w r) (runBits codeLen r) := by
+  have x := put_code hc hs hw
+  exact x.trans (put_writes x.2.1 _ _ hv)
+
+theorem writeTables_writes (p : Plan) (hcc : codeOk p.codeLen = true)
+    (h2 : p.litLen.size - 257 < 2 ^ 5) (h4 : p.distLen.size - 1 < 2 ^ 5) (h6 : p.ncode - 4 < 2 ^ 4)
+    (h7 : ∀ j ∈ List.range' 0 p.ncode, p.codeLen[codeOrder[j]!]! < 8)
+    (r3 : ∀ r ∈ p.runs, symOk p.codeLen r.1 = true ∧ r.2.1 < 2 ^ r.2.2)
+    (w : Writer) (hw : w.Ok) (hn : w.n < 8) : Writes w (writeTables w p) (tableBits p) := by
+  have header : ∀ w : Writer, w.Ok → w.n < 8 → Writes w
+      (w.put (p.litLen.size - 257) 5 |>.put (p.distLen.size - 1) 5 |>.put (p.ncode - 4) 4)
+      (natBits (p.litLen.size - 257) 5 ++ natBits (p.distLen.size - 1) 5
+        ++ natBits (p.ncode - 4) 4) := by
+    intro w hw _
+    have a := put_writes hw _ 5 h2
+    have b := a.trans (put_writes a.2.1 _ 5 h4)
+    exact b.trans (put_writes b.2.1 _ 4 h6)
+  have lengths := fun (w : Writer) (hw : w.Ok) (hn : w.n < 8) =>
+    foldl_writes (fun w i => w.put p.codeLen[codeOrder[i]!]! 3)
+      (fun i => natBits p.codeLen[codeOrder[i]!]! 3) (List.range' 0 p.ncode)
+      (fun i hi w hw _ => put_writes hw _ 3 (h7 i hi)) w hw hn
+  have runs := fun (w : Writer) (hw : w.Ok) (hn : w.n < 8) =>
+    foldl_writes (writeRun (canonical p.codeLen) p.codeLen) (runBits p.codeLen) p.runs
+      (fun r hr w hw _ => writeRun_writes hcc (r3 r hr).1 (r3 r hr).2 hw) w hw hn
+  have a := header w hw hn
+  have b := a.trans (lengths _ a.2.1 a.2.2.1)
+  have c := b.trans (runs _ b.2.1 b.2.2.1)
+  unfold writeTables tableBits
+  dsimp only
+  exact c
+
+/-- 検査を通った表は、書くと展開側で同じ表になる -/
+theorem plan_spec (p : Plan) (ts : Array Token) (h : planOk p ts = true) :
+    (∀ w : Writer, w.Ok → w.n < 8 → Writes w (writeTables w p) (tableBits p)) ∧
+    Reads dynamicTables (tableBits p) (Huff.build p.litLen, Huff.build p.distLen) ∧
+    codeOk p.litLen = true ∧ codeOk p.distLen = true ∧ symOk p.litLen 256 = true ∧
+    (∀ t ∈ ts.toList, tokenCoded p.litLen p.distLen t = true) := by
+  unfold planOk at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, hcc⟩, hcl⟩, hcd⟩, h256⟩, hts⟩,
+    hruns⟩ := h
+  have h7' : ∀ j ∈ List.range' 0 p.ncode, p.codeLen[codeOrder[j]!]! < 8 := fun j hj =>
+    of_decide_eq_true (List.all_eq_true.mp h7 j hj)
+  obtain ⟨r1, r2, r3⟩ := runs_spec hcc p.runs #[] hruns
+  rw [← Array.all_toList] at hts
+  refine ⟨?_, ?_, hcl, hcd, h256, List.all_eq_true.mp hts⟩
+  · exact fun w hw hn => writeTables_writes p hcc (by omega) (by omega) (by omega) h7' r3 w hw hn
+  · unfold dynamicTables tableBits
+    simp only [List.append_assoc]
+    refine reads_bind (reads_bits _ 5 (by omega)) ?_
+    refine reads_bind (reads_bits _ 5 (by omega)) ?_
+    refine reads_bind (reads_bits _ 4 (by omega)) ?_
+    have e1 : p.litLen.size - 257 + 257 = p.litLen.size := by omega
+    have e2 : p.distLen.size - 1 + 1 = p.distLen.size := by omega
+    have e3 : p.ncode - 4 + 4 = p.ncode := by omega
+    simp only [e1, e2, e3]
+    refine reads_bind (reads_codeLengths p.codeLen p.ncode 0 _ h7') ?_
+    rw [h8]
+    have esize : p.litLen.size + p.distLen.size = (p.litLen ++ p.distLen).size := by simp
+    rw [← List.append_nil (p.runs.flatMap _), esize]
+    refine reads_bind (r1 _ (by simp at r2; omega)) ?_
+    rw [ite_eq_right (by simp)]
+    have x1 : (p.litLen ++ p.distLen).extract 0 p.litLen.size = p.litLen := by
+      simp [Array.extract_append]
+    have x2 : (p.litLen ++ p.distLen).extract p.litLen.size (p.litLen ++ p.distLen).size
+        = p.distLen := by
+      simp [Array.extract_append]
+    rw [x1, x2]
+    exact reads_pure _
+
+/-! ## ブロックを書く -/
+
+theorem fixed_coded {out : ByteArray} {t : Token} (ht : TokenOk out t) :
+    tokenCoded fixedLitLengths fixedDistLengths t = true := by
+  unfold TokenOk at ht
+  unfold tokenCoded
+  split <;> rename_i h0
+  · rw [ite_eq_left h0] at ht
+    exact symOk_fixedLit _ (List.mem_range.mpr (by omega))
+  · rw [ite_eq_right h0] at ht
+    obtain ⟨l1, _, _⟩ := lenCode_ok t.len (by rw [List.mem_range'_1]; omega)
+    obtain ⟨d1, _, _⟩ := distCode_ok t.back (by rw [List.mem_range'_1]; omega)
+    rw [Bool.and_eq_true]
+    exact ⟨symOk_fixedLit _ (List.mem_range.mpr (by omega)),
+      symOk_fixedDist _ (List.mem_range.mpr d1)⟩
+
+theorem valid_fixed_coded (ts : List Token) (out : ByteArray) (hv : Valid out ts) :
+    ∀ t ∈ ts, tokenCoded fixedLitLengths fixedDistLengths t = true := by
+  induction ts generalizing out with
+  | nil => simp
+  | cons x xs ih =>
+    intro t ht
+    rcases List.mem_cons.mp ht with rfl | ht
+    · exact fixed_coded hv.1
+    · exact ih _ hv.2 t ht
+
+/-- 固定ハフマンのブロック -/
+theorem emits_fixed (limit : Nat) (last : Bool) (out : ByteArray) (ts : Array Token)
+    (hv : Valid out ts.toList) (hlim : (ts.toList.foldl expandToken out).size ≤ limit)
+    (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
+    Emits limit last w
+      (writeBody (w.put last.toNat 1 |>.put 1 2) fixedLitLengths fixedDistLengths ts)
+      out (ts.toList.foldl expandToken out) := by
+  have hlast : last.toNat < 2 ^ 1 := by cases last <;> decide
+  have h256 : symOk fixedLitLengths 256 = true := symOk_fixedLit 256 (by simp)
+  have hc := valid_fixed_coded ts.toList out hv
+  have a := put_writes hw last.toNat 1 hlast
+  have b := a.trans (put_writes a.2.1 1 2 (by decide))
+  have c := b.trans
+    (writeBody_writes check_fixedLit check_fixedDist h256 hv hc b.2.1 b.2.2.1)
+  have blk := huff_block limit last w.toBits.length 1 (Or.inl rfl) [] fixedLitLengths
+    fixedDistLengths (reads_pure _) check_fixedLit check_fixedDist h256 out ts.toList hv hc hlim
+  rw [List.append_nil] at blk
+  exact ⟨_, 1, c, blk, by simp only [List.length_append, length_natBits]; omega⟩
+
+/-- 動的ハフマンのブロック -/
+theorem emits_dynamic (limit : Nat) (last : Bool) (out : ByteArray) (ts : Array Token)
+    (p : Plan) (hp : planOk p ts = true)
+    (hv : Valid out ts.toList) (hlim : (ts.toList.foldl expandToken out).size ≤ limit)
+    (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
+    Emits limit last w
+      (writeBody (writeTables (w.put last.toNat 1 |>.put 2 2) p) p.litLen p.distLen ts)
+      out (ts.toList.foldl expandToken out) := by
+  have hlast : last.toNat < 2 ^ 1 := by cases last <;> decide
+  obtain ⟨hwt, hrt, hcl, hcd, h256, hc⟩ := plan_spec p ts hp
+  have a := put_writes hw last.toNat 1 hlast
+  have b := a.trans (put_writes a.2.1 2 2 (by decide))
+  have c := b.trans (hwt _ b.2.1 b.2.2.1)
+  have d := c.trans (writeBody_writes hcl hcd h256 hv hc c.2.1 c.2.2.1)
+  have blk := huff_block limit last w.toBits.length 2 (Or.inr rfl) (tableBits p) p.litLen p.distLen
+    hrt hcl hcd h256 out ts.toList hv hc hlim
+  exact ⟨_, 1, d, blk, by simp only [List.length_append, length_natBits]; omega⟩
+
+theorem writeBlock_emits (limit : Nat) (last : Bool) (data : ByteArray) (ts : Array Token)
+    (from_ to_ : Nat) (hft : from_ ≤ to_) (ht : to_ ≤ data.size) (hlim : to_ ≤ limit)
+    (hv : Valid (data.extract 0 from_) ts.toList)
+    (hexp : ts.toList.foldl expandToken (data.extract 0 from_) = data.extract 0 to_)
+    (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
+    Emits limit last w (writeBlock w data ts from_ to_ last.toNat)
+      (data.extract 0 from_) (data.extract 0 to_) := by
+  have hsize : (ts.toList.foldl expandToken (data.extract 0 from_)).size ≤ limit := by
+    rw [hexp, ByteArray.size_extract]; omega
+  unfold writeBlock
+  dsimp only
+  split
+  · exact writeStored_emits limit last data from_ to_ hft ht hlim w hw hn
+  · split
+    · rename_i hcond
+      rw [Bool.and_eq_true] at hcond
+      rw [← hexp]
+      exact emits_dynamic limit last _ ts _ hcond.2 hv hsize w hw hn
+    · rw [← hexp]
+      exact emits_fixed limit last _ ts hv hsize w hw hn
+
+/-! ## ブロックの列 -/
+
+theorem valid_append (out : ByteArray) (a b : List Token) (h : Valid out (a ++ b)) :
+    Valid out a ∧ Valid (a.foldl expandToken out) b := by
+  induction a generalizing out with
+  | nil => exact ⟨trivial, h⟩
+  | cons x xs ih =>
+    obtain ⟨h1, h2⟩ := ih _ h.2
+    exact ⟨⟨h.1, h1⟩, h2⟩
+
+/-- 展開は後ろに足すだけなので、展開済みの部分は変わらない -/
+theorem copyBack_prefix (out : ByteArray) (back len : Nat) :
+    out.data.toList <+: (copyBack out back len).data.toList := by
+  induction len generalizing out with
+  | zero => exact List.prefix_rfl
+  | succ len ih =>
+    rw [copyBack]
+    exact List.IsPrefix.trans (by simp [ByteArray.push]) (ih _)
+
+theorem foldl_prefix (ts : List Token) (out : ByteArray) :
+    out.data.toList <+: (ts.foldl expandToken out).data.toList := by
+  induction ts generalizing out with
+  | nil => exact List.prefix_rfl
+  | cons t ts ih =>
+    refine List.IsPrefix.trans ?_ (ih _)
+    unfold expandToken
+    split
+    · simp [ByteArray.push]
+    · exact copyBack_prefix _ _ _
+
+theorem eq_extract_of_prefix (a data : ByteArray) (h : a.data.toList <+: data.data.toList) :
+    a = data.extract 0 a.size := by
+  apply ByteArray.ext
+  apply Array.toList_inj.mp
+  rw [ByteArray.data_extract, Array.toList_extract, List.extract_eq_take_drop]
+  simpa using List.prefix_iff_eq_take.mp h
+
+theorem foldl_tokenSize (l : List Token) (a : Nat) :
+    l.foldl (fun n t => n + tokenSize t) a = a + (l.map tokenSize).sum := by
+  induction l generalizing a with
+  | nil => simp
+  | cons x xs ih => rw [List.foldl_cons, ih, List.map_cons, List.sum_cons]; omega
+
+theorem deflateBlocks_emits (limit : Nat) (data : ByteArray) (hlim : data.size ≤ limit)
+    (tokens : Array Token) (start from_ : Nat) (hf : from_ ≤ data.size)
+    (hv : Valid (data.extract 0 from_) (tokens.toList.drop start))
+    (hexp : (tokens.toList.drop start).foldl expandToken (data.extract 0 from_) = data)
+    (w : Writer) (hw : w.Ok) (hn : w.n < 8) :
+    Emits limit true w (deflateBlocks data tokens start from_ w) (data.extract 0 from_) data := by
+  induction h : tokens.size - start using Nat.strongRecOn generalizing start from_ w with
+  | ind d ih =>
+    -- このブロックと残りを、トークンのリストの上で表す
+    have hchunkList : (tokens.extract start (start + blockTokens)).toList
+        = (tokens.toList.drop start).take blockTokens := by
+      rw [Array.toList_extract, List.extract_eq_take_drop, Nat.add_sub_cancel_left]
+    have hrestList : (tokens.toList.drop start).drop blockTokens
+        = tokens.toList.drop (start + blockTokens) := by rw [List.drop_drop]
+    have hto : (tokens.extract start (start + blockTokens)).foldl (fun n t => n + tokenSize t) from_
+        = from_ + (((tokens.toList.drop start).take blockTokens).map tokenSize).sum := by
+      rw [← Array.foldl_toList, hchunkList, foldl_tokenSize]
+    generalize hts : tokens.toList.drop start = ts at hv hexp hchunkList hrestList hto
+    have hsplit := List.take_append_drop blockTokens ts
+    have hv' := valid_append _ (ts.take blockTokens) (ts.drop blockTokens) (by rwa [hsplit])
+    have hexp' : (ts.drop blockTokens).foldl expandToken
+        ((ts.take blockTokens).foldl expandToken (data.extract 0 from_)) = data := by
+      rw [← List.foldl_append, hsplit, hexp]
+    have hp := foldl_prefix (ts.drop blockTokens)
+      ((ts.take blockTokens).foldl expandToken (data.extract 0 from_))
+    rw [hexp'] at hp
+    have hsize : ((ts.take blockTokens).foldl expandToken (data.extract 0 from_)).size
+        = from_ + ((ts.take blockTokens).map tokenSize).sum := by
+      rw [foldl_size, ByteArray.size_extract]; omega
+    have hchunk : (ts.take blockTokens).foldl expandToken (data.extract 0 from_)
+        = data.extract 0 (from_ + ((ts.take blockTokens).map tokenSize).sum) := by
+      rw [← hsize]; exact eq_extract_of_prefix _ _ hp
+    have hle : from_ + ((ts.take blockTokens).map tokenSize).sum ≤ data.size := by
+      have := hp.length_le
+      simp only [Array.length_toList, ByteArray.size_data] at this
+      omega
+    rw [deflateBlocks]
+    rw [hto]
+    by_cases hlast : tokens.size ≤ start + blockTokens
+    · rw [ite_eq_left hlast]
+      have e : ts.drop blockTokens = [] := by
+        rw [hrestList]; exact List.drop_eq_nil_of_le (by simpa using hlast)
+      have hend : data.extract 0 (from_ + ((ts.take blockTokens).map tokenSize).sum) = data := by
+        rw [← hchunk]; rw [e] at hexp'; exact hexp'
+      have := writeBlock_emits limit true data (tokens.extract start (start + blockTokens)) from_
+        (from_ + ((ts.take blockTokens).map tokenSize).sum) (by omega) hle (by omega)
+        (by rw [hchunkList]; exact hv'.1) (by rw [hchunkList]; exact hchunk) w hw hn
+      rwa [hend] at this
+    · rw [ite_eq_right hlast]
+      have h1 := writeBlock_emits limit false data (tokens.extract start (start + blockTokens)) from_
+        (from_ + ((ts.take blockTokens).map tokenSize).sum) (by omega) hle (by omega)
+        (by rw [hchunkList]; exact hv'.1) (by rw [hchunkList]; exact hchunk) w hw hn
+      obtain ⟨l, k, a, b, c⟩ := h1
+      refine Emits.trans ⟨l, k, a, b, c⟩ ?_
+      rw [hchunk, hrestList] at hv' hexp'
+      exact ih (tokens.size - (start + blockTokens)) (by simp only [blockTokens] at hlast ⊢; omega)
+        (start + blockTokens) _ hle hv'.2 hexp' _ a.2.1 a.2.2.1 rfl
+
+/-! ## zlib の枠 -/
 
 theorem split_be32 (x : Nat) (h : x < 2 ^ 32) :
     (x >>> 24 % 256) <<< 24 ||| (x >>> 16 % 256) <<< 16 ||| (x >>> 8 % 256) <<< 8 ||| x % 256
@@ -888,37 +1425,43 @@ theorem be32_pushBe32 (b : ByteArray) (v : UInt32) : be32 (pushBe32 b v) b.size 
   rw [h0, h1, h2, h3]
   simpa [UInt32.toNat_shiftRight] using split_be32 v.toNat v.toNat_lt
 
-/-- 固定ハフマンで圧縮したものを展開すると、元のデータに戻る -/
-theorem decompress_compressFixed (data : ByteArray) (limit : Nat) (hl : data.size ≤ limit) :
-    decompress (compressFixed data) limit = .ok data := by
+/-- zlib の枠。中身の DEFLATE がブロックとして展開できれば、全体が往復する -/
+theorem zlib_roundtrip (data : ByteArray) (limit : Nat) (w' : Writer)
+    (h : Emits limit true { out := ByteArray.empty.push 0x78 |>.push 0x9c } w' .empty data) :
+    decompress (pushBe32 w'.align.out (adler32 data)) limit = .ok data := by
   let w0 : Writer := { out := ByteArray.empty.push 0x78 |>.push 0x9c }
-  let w := deflateFixed w0 data
+  let w := w'.align
   let z := pushBe32 w.out (adler32 data)
-  have hz : compressFixed data = z := rfl
-  have hw0 : w0.Ok := Nat.two_pow_pos 0
   have hbits0 : w0.toBits = byteBits [0x78, 0x9c] := by rfl
-  obtain ⟨pad, hpad, hbits⟩ := deflateFixed_bits w0 data hw0
-  have hbits' : dataBits w.out = byteBits [0x78, 0x9c] ++ blockBits data ++ natBits 0 pad := by
-    rw [← hbits0]; exact hbits
+  obtain ⟨l, k, a, blk, hk⟩ := h
+  have al := align_writes a.2.1 a.2.2.1
+  have all := a.trans al.1
+  obtain ⟨pad, hpad, hpadEq⟩ : ∃ pad, pad < 8 ∧ (8 - w'.n) % 8 = pad :=
+    ⟨_, Nat.mod_lt _ (by omega), rfl⟩
+  have hbits' : dataBits w.out = byteBits [0x78, 0x9c] ++ l ++ natBits 0 pad := by
+    have h := all.1
+    have e : w.toBits = dataBits w.out := by
+      show byteBits w.out.data.toList ++ natBits w.acc w.n = byteBits w.out.data.toList
+      rw [show w.n = 0 from al.2]; simp [natBits]
+    rw [e, hbits0, hpadEq] at h
+    rw [h, List.append_assoc]
   -- 先頭の 2 バイトと長さ
-  obtain ⟨tail, htail⟩ := deflateFixed_prefix w0 data
+  obtain ⟨tail, htail⟩ := all.2.2.2
   have hbytes : z.data.toList = (0x78 : UInt8) :: (0x9c : UInt8) :: (tail ++
       [(adler32 data >>> 24).toUInt8, (adler32 data >>> 16).toUInt8,
        (adler32 data >>> 8).toUInt8, (adler32 data).toUInt8]) := by
     have : w.out.data.toList = (0x78 : UInt8) :: (0x9c : UInt8) :: tail := by
-      rw [show w = deflateFixed w0 data from rfl, ← htail]
+      rw [show w = w'.align from rfl, ← htail]
       rfl
     simp [z, pushBe32, ByteArray.push, this]
   have hsize : z.size = w.out.size + 4 := by
     simp [z, pushBe32, ByteArray.size_push]
-  have hlen : 8 * w.out.size = 16 + (blockBits data).length + pad := by
+  have hlen : 8 * w.out.size = 16 + l.length + pad := by
     have := congrArg List.length hbits'
     rw [dataBits, length_byteBits] at this
     simp only [List.length_append, length_byteBits, length_natBits, List.length_cons,
       List.length_nil, Array.length_toList] at this
     exact this
-  have hblock : 3 ≤ (blockBits data).length := by
-    simp only [blockBits, List.length_append, length_natBits]; omega
   have h0 : z[0]! = 0x78 := by
     have hlt : 0 < z.size := by omega
     rw [getElem!_pos z 0 hlt]
@@ -932,13 +1475,7 @@ theorem decompress_compressFixed (data : ByteArray) (limit : Nat) (hl : data.siz
     rw [← Array.getElem_toList]
     simp [hbytes]
   -- 展開
-  let fuel := z.size * 8 + 1
-  have hfuel : (tokenize data).toList.length < fuel := by
-    have := length_le_bits _ _ (valid_tokenize data)
-    have : ((tokenize data).toList.flatMap tokenBits).length ≤ (blockBits data).length := by
-      simp only [blockBits, List.length_append]; omega
-    omega
-  have hat : At { data := z, pos := 16 } (blockBits data ++ (natBits 0 pad ++
+  have hat : At { data := z, pos := 16 } (l ++ (natBits 0 pad ++
       byteBits [(adler32 data >>> 24).toUInt8, (adler32 data >>> 16).toUInt8,
        (adler32 data >>> 8).toUInt8, (adler32 data).toUInt8])) := by
     have : dataBits z = dataBits w.out ++
@@ -952,17 +1489,44 @@ theorem decompress_compressFixed (data : ByteArray) (limit : Nat) (hl : data.siz
     rw [List.drop_left' (by rw [length_byteBits]; rfl)]
     exact List.prefix_rfl
   have hrun : inflate limit { data := z, pos := 16 }
-      = .ok (data, { data := z, pos := 16 + (blockBits data).length }) := by
-    have := (blocks_spec data limit fuel (z.size * 8) hl hfuel _ _ hat).1
-    exact this
-  have htailpos : (16 + (blockBits data).length + 7) / 8 = w.out.size := by omega
+      = .ok (data, { data := z, pos := 16 + l.length }) := by
+    have hb := blk (z.size * 8 + 1) (z.size * 8 + 1 - k) [] data (by omega) ⟨rfl, rfl⟩
+    have e : z.size * 8 + 1 - k + k = z.size * 8 + 1 := by omega
+    rw [e, List.append_nil] at hb
+    have hw0 : w0.toBits.length = 16 := by rw [hbits0, length_byteBits]; rfl
+    exact (hb { data := z, pos := 16 } _ hw0.symm hat).1.trans (by rw [hw0])
+  have htailpos : (16 + l.length + 7) / 8 = w.out.size := by omega
   have hadler : be32 z w.out.size = (adler32 data).toNat := be32_pushBe32 _ _
-  rw [hz]
+  show decompress z limit = .ok data
   unfold decompress
   rw [ite_eq_right (by omega), h0, h1]
   simp only [StateT.run, bind, Except.bind, pure, Except.pure]
   rw [ite_eq_right (by decide), hrun]
   dsimp only
   rw [htailpos, ite_eq_right (by omega), ite_eq_right (by simp [hadler])]
+
+theorem foldl_tokenize (data : ByteArray) :
+    (tokenize data).toList.foldl expandToken .empty = data := by
+  rw [Array.foldl_toList]; exact expand_tokenize data
+
+/-- `compress` したものを展開すると、元のデータに戻る -/
+theorem decompress_compress (data : ByteArray) (limit : Nat) (hl : data.size ≤ limit) :
+    decompress (compress data) limit = .ok data := by
+  have e0 : data.extract 0 0 = ByteArray.empty := by simp
+  have := deflateBlocks_emits limit data hl (tokenize data) 0 0 (Nat.zero_le _)
+    (by rw [e0, List.drop_zero]; exact valid_tokenize data)
+    (by rw [e0, List.drop_zero]; exact foldl_tokenize data)
+    { out := ByteArray.empty.push 0x78 |>.push 0x9c } (Nat.two_pow_pos 0) (by decide)
+  rw [e0] at this
+  exact zlib_roundtrip data limit _ this
+
+/-- 固定ハフマンで圧縮したものを展開すると、元のデータに戻る -/
+theorem decompress_compressFixed (data : ByteArray) (limit : Nat) (hl : data.size ≤ limit) :
+    decompress (compressFixed data) limit = .ok data := by
+  have := emits_fixed limit true .empty (tokenize data) (valid_tokenize data)
+    (by rw [foldl_tokenize]; exact hl)
+    { out := ByteArray.empty.push 0x78 |>.push 0x9c } (Nat.two_pow_pos 0) (by decide)
+  rw [foldl_tokenize] at this
+  exact zlib_roundtrip data limit _ this
 
 end Hlang.Zlib

@@ -11,8 +11,8 @@ PNG の読み書き（`Hlang/Png.lean`、インターレースは未対応）、
 アニメーション GIF の読み書き（`Hlang/Gif.lean`）があります。
 
 `Hlang/ZlibProofs.lean` は、ビット列の往復、固定ハフマン符号の復号、LZ77 の往復を証明しています。
-固定ハフマンだけを使う `compressFixed` については、全体の往復（`decompress (compressFixed data) limit = .ok data`、
-ただし `data.size ≤ limit`）を証明しています。方式を選ぶ `compress` の往復は証明していません。
+全体の往復（`data.size ≤ limit` なら `decompress (compress data) limit = .ok data`）を証明しています。
+固定ハフマンだけを使う `compressFixed` も同様です。
 
 見つかった問題と修正、残っていることは [docs/zlib-image-notes.md](docs/zlib-image-notes.md) にあります。
 

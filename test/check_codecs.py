@@ -320,13 +320,36 @@ def check_gif(tmp):
             check(f"gif 減色 {name}: PSNR {value:.1f} < {threshold}", value >= threshold)
 
 
+# ---- 写真 ----
+
+def check_photo(tmp):
+    """test/chomado.jpg があれば、実際の写真でも確かめる（画像はリポジトリに含めない）"""
+    photo = ROOT / "test" / "chomado.jpg"
+    if not photo.exists():
+        print("写真: test/chomado.jpg がないので飛ばした")
+        return
+    im = Image.open(photo).convert("RGBA")
+    size, rgba = im.size, im.tobytes()
+    src, raw, out = tmp / "p.png", tmp / "p.raw", tmp / "p.out"
+    im.save(src)
+    if tool("png", src, raw, out):
+        check("写真 png: 読み込み", raw.read_bytes() == rgba)
+        check("写真 png: 書き出し", Image.open(io.BytesIO(out.read_bytes())).convert("RGBA").tobytes() == rgba)
+    src.write_bytes(rgba)
+    if tool("compress", src, out):
+        check("写真 zlib: Python で展開", zlib.decompress(out.read_bytes()) == rgba)
+    if tool("gif-from-rgba", *size, src, out):
+        value = psnr(im.convert("RGB").tobytes(), Image.open(io.BytesIO(out.read_bytes())).convert("RGB").tobytes())
+        check(f"写真 gif 減色: PSNR {value:.1f} < 35", value >= 35)
+
+
 def main():
     if subprocess.run(["lake", "build", "codectool"], cwd=ROOT).returncode != 0:
         sys.exit("ビルドに失敗")
     random.seed(1)
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        for name, f in [("zlib", check_zlib), ("PNG", check_png)] + ([("GIF", check_gif)] if Image else []):
+        for name, f in [("zlib", check_zlib), ("PNG", check_png)] + ([("GIF", check_gif), ("写真", check_photo)] if Image else []):
             before = len(failures)
             f(tmp)
             print(f"{name}: 失敗 {len(failures) - before}")

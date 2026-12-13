@@ -37,7 +37,7 @@ def fixedLitLengths : Array Nat :=
 
 def fixedDistLengths : Array Nat := Array.replicate 30 5
 /-- 符号長の符号長を並べる順 -/
-private def codeOrder : Array Nat := #[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+def codeOrder : Array Nat := #[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
 
 /-! ## 展開 -/
 
@@ -91,41 +91,64 @@ def Huff.walk (h : Huff) : (fuel len code first index : Nat) → M Nat
 
 def Huff.decode (h : Huff) : M Nat := h.walk 15 1 0 0 0
 
+/-- 符号長の符号長を `n` 個読む。`i` は `codeOrder` の位置 -/
+def readCodeLengths : (n i : Nat) → Array Nat → M (Array Nat)
+  | 0, _, acc => pure acc
+  | n + 1, i, acc => do
+    let v ← bits 3
+    readCodeLengths n (i + 1) (acc.set! codeOrder[i]! v)
+
+/-- 符号長の記号 `s` に続く追加ビットの数 -/
+def extraBits (s : Nat) : Nat :=
+  if s < 16 then 0 else if s = 16 then 2 else if s = 17 then 3 else 7
+
+/-- 記号 `s` と追加ビットの値 `v` の分だけ、符号長を足す -/
+def stepRun (acc : Array Nat) (s v : Nat) : Option (Array Nat) :=
+  if s < 16 then some (acc.push s)
+  else if s = 16 then
+    if acc.size = 0 then none else some (acc ++ Array.replicate (v + 3) acc.back!)
+  else if s = 17 then some (acc ++ Array.replicate (v + 3) 0)
+  else some (acc ++ Array.replicate (v + 11) 0)
+
+/-- 符号長が `total` 個になるまで読む -/
+def readLengths (h : Huff) (total : Nat) : (fuel : Nat) → Array Nat → M (Array Nat)
+  | 0, acc => pure acc
+  | fuel + 1, acc =>
+    if acc.size < total then do
+      let s ← h.decode
+      let v ← bits (extraBits s)
+      match stepRun acc s v with
+      | some next => readLengths h total fuel next
+      | none => throw "符号長の繰り返しが不正"
+    else pure acc
+
 def dynamicTables : M (Huff × Huff) := do
   let nlit := (← bits 5) + 257
   let ndist := (← bits 5) + 1
   let ncode := (← bits 4) + 4
-  let mut codeLengths := Array.replicate 19 0
-  for i in [0:ncode] do
-    codeLengths := codeLengths.set! codeOrder[i]! (← bits 3)
-  let codeHuff := Huff.build codeLengths
-  let mut lengths : Array Nat := #[]
-  while lengths.size < nlit + ndist do
-    let s ← codeHuff.decode
-    if s < 16 then
-      lengths := lengths.push s
-    else
-      if s == 16 && lengths.isEmpty then throw "符号長の繰り返しが不正"
-      let value := if s == 16 then lengths.back! else 0
-      let times ← if s == 16 then pure ((← bits 2) + 3)
-                  else if s == 17 then pure ((← bits 3) + 3)
-                  else pure ((← bits 7) + 11)
-      for _ in [0:times] do
-        lengths := lengths.push value
-  if lengths.size != nlit + ndist then throw "符号長の個数が合わない"
-  return (Huff.build (lengths.extract 0 nlit), Huff.build (lengths.extract nlit lengths.size))
+  let codeLengths ← readCodeLengths ncode 0 (Array.replicate 19 0)
+  let lengths ← readLengths (Huff.build codeLengths) (nlit + ndist) (nlit + ndist) #[]
+  if lengths.size ≠ nlit + ndist then throw "符号長の個数が合わない"
+  else pure (Huff.build (lengths.extract 0 nlit), Huff.build (lengths.extract nlit lengths.size))
+
+/-- 無圧縮の `n` バイトを読む -/
+def readBytes : Nat → ByteArray → M ByteArray
+  | 0, out => pure out
+  | n + 1, out => do
+    let v ← bits 8
+    readBytes n (out.push v.toUInt8)
+
+/-- 次のバイト境界まで読み飛ばす -/
+def skipToByte : M Unit := modify fun s => { s with pos := (s.pos + 7) / 8 * 8 }
 
 /-- 無圧縮ブロックを展開する -/
 def inflateStored (limit : Nat) (out : ByteArray) : M ByteArray := do
-  modify fun s => { s with pos := (s.pos + 7) / 8 * 8 }
+  skipToByte
   let len ← bits 16
   let nlen ← bits 16
-  if len + nlen != 0xffff then throw "無圧縮ブロックの長さが不正"
-  if out.size + len > limit then throw "展開後のデータが大きすぎる"
-  let mut out := out
-  for _ in [0:len] do
-    out := out.push (← bits 8).toUInt8
-  return out
+  if len + nlen ≠ 0xffff then throw "無圧縮ブロックの長さが不正"
+  else if out.size + len > limit then throw "展開後のデータが大きすぎる"
+  else readBytes len out
 
 /-- ハフマン符号のブロックの中身を、終端記号まで展開する。`fuel` は読む記号数の上限 -/
 def inflateCodes (lit dist : Huff) (limit : Nat) : (fuel : Nat) → ByteArray → M ByteArray
@@ -352,17 +375,49 @@ def writeToken (lit litLen dist distLen : Array Nat) (w : Writer) (t : Token) : 
       |>.put dist[d]! distLen[d]!
       |>.put (t.back - distBase[d]!) distExtra[d]!
 
-private def writeTokens (w : Writer) (tokens : Array Token) (start stop : Nat)
-    (litLen distLen : Array Nat) : Writer := Id.run do
+/-! ### 表の検査 -/
+
+/-- `v` の下位 `n` ビットを、下位から順に並べる -/
+def natBits (v n : Nat) : List Bool := (List.range n).map v.testBit
+
+/-- `Huff.walk` を、ビットのリストの上で動かしたもの -/
+def pureWalk (h : Huff) : (fuel len code first index : Nat) → List Bool → Option (Nat × List Bool)
+  | 0, _, _, _, _, _ => none
+  | _ + 1, _, _, _, _, [] => none
+  | fuel + 1, len, code, first, index, b :: l =>
+    let code := code ||| b.toNat
+    let n := h.count[len]!
+    if code < first + n then some (h.symbol[index + code - first]!, l)
+    else pureWalk h fuel (len + 1) (code <<< 1) ((first + n) <<< 1) (index + n) l
+
+/-- 符号長のあるすべての記号で、符号語がその記号に復号されるか -/
+def codeOk (lengths : Array Nat) : Bool :=
+  let h := Huff.build lengths
+  let codes := canonical lengths
+  (List.range lengths.size).all fun s =>
+    lengths[s]! == 0 ||
+      (decide (codes[s]! < 2 ^ lengths[s]!) &&
+        pureWalk h 15 1 0 0 0 (natBits codes[s]! lengths[s]!) == some (s, []))
+
+/-- 記号 `s` に符号があるか -/
+def symOk (lengths : Array Nat) (s : Nat) : Bool := s < lengths.size && 0 < lengths[s]!
+
+/-- トークンを書くのに使う記号に、すべて符号があるか -/
+def tokenCoded (litLen distLen : Array Nat) (t : Token) : Bool :=
+  if t.back = 0 then symOk litLen t.len
+  else symOk litLen (257 + codeFor lenBase t.len) && symOk distLen (codeFor distBase t.back)
+
+/-! ### ブロックを書く -/
+
+/-- トークンの列と終端記号を書く -/
+def writeBody (w : Writer) (litLen distLen : Array Nat) (tokens : Array Token) : Writer :=
   let lit := canonical litLen
   let dist := canonical distLen
-  let mut w := w
-  for k in [start:stop] do
-    w := writeToken lit litLen dist distLen w tokens[k]!
-  return w.put lit[256]! litLen[256]!
+  let w := tokens.foldl (writeToken lit litLen dist distLen) w
+  w.put lit[256]! litLen[256]!
 
 /-- 符号長の並びを 0〜18 の記号にする。(記号, 追加ビットの値, 追加ビット数) -/
-private def runLengths (lengths : Array Nat) : Array (Nat × Nat × Nat) := Id.run do
+def runLengths (lengths : Array Nat) : Array (Nat × Nat × Nat) := Id.run do
   let mut out := #[]
   let mut i := 0
   while i < lengths.size do
@@ -390,104 +445,136 @@ private def runLengths (lengths : Array Nat) : Array (Nat × Nat × Nat) := Id.r
       out := out.push (v, 0, 0)
   return out
 
-/-- トークン `start..stop`（元データの `from_..to_`）を、無圧縮・固定・動的のうち短い形で書く -/
-private def writeBlock (w : Writer) (data : ByteArray) (tokens : Array Token)
-    (start stop from_ to_ : Nat) (final : Bool) : Writer := Id.run do
+/-- 動的ハフマンのブロックで使う表。`runs` は (記号, 追加ビットの値, 追加ビット数) -/
+structure Plan where
+  litLen : Array Nat
+  distLen : Array Nat
+  codeLen : Array Nat
+  ncode : Nat
+  runs : List (Nat × Nat × Nat)
+
+def makePlan (tokens : Array Token) : Plan := Id.run do
   let mut litFreq := Array.replicate 286 0
   let mut distFreq := Array.replicate 30 0
-  let mut extra := 0
-  for k in [start:stop] do
-    let t := tokens[k]!
+  for t in tokens do
     if t.back == 0 then
       litFreq := litFreq.modify t.len (· + 1)
     else
-      let i := codeFor lenBase t.len
-      let d := codeFor distBase t.back
-      litFreq := litFreq.modify (257 + i) (· + 1)
-      distFreq := distFreq.modify d (· + 1)
-      extra := extra + lenExtra[i]! + distExtra[d]!
+      litFreq := litFreq.modify (257 + codeFor lenBase t.len) (· + 1)
+      distFreq := distFreq.modify (codeFor distBase t.back) (· + 1)
   litFreq := litFreq.modify 256 (· + 1)
-  let cost (freq lengths : Array Nat) : Nat := Id.run do
-    let mut sum := 0
-    for h : i in [0:freq.size] do
-      sum := sum + freq[i] * lengths[i]!
-    return sum
-  -- 動的ハフマンのヘッダ
   let litLen := codeLengths litFreq 15
   let distLen := codeLengths distFreq 15
   let mut nlit := 286
   while nlit > 257 && litLen[nlit - 1]! == 0 do nlit := nlit - 1
   let mut ndist := 30
   while ndist > 1 && distLen[ndist - 1]! == 0 do ndist := ndist - 1
-  let runs := runLengths (litLen.extract 0 nlit ++ distLen.extract 0 ndist)
+  let litLen := litLen.extract 0 nlit
+  let distLen := distLen.extract 0 ndist
+  let runs := runLengths (litLen ++ distLen)
   let codeFreq := runs.foldl (fun f r => f.modify r.1 (· + 1)) (Array.replicate 19 0)
   let codeLen := codeLengths codeFreq 7
   let mut ncode := 19
   while ncode > 4 && codeLen[codeOrder[ncode - 1]!]! == 0 do ncode := ncode - 1
-  let header := runs.foldl (fun n r => n + codeLen[r.1]! + r.2.2) (14 + 3 * ncode)
-  let dynamic := header + cost litFreq litLen + cost distFreq distLen + extra
-  let fixed := cost litFreq fixedLitLengths + cost distFreq fixedDistLengths + extra
+  return { litLen, distLen, codeLen, ncode, runs := runs.toList }
+
+/-- `runs` を展開側と同じ手順で読むと、`expected` になるか -/
+def runsOk (codeLen expected : Array Nat) : List (Nat × Nat × Nat) → Array Nat → Bool
+  | [], acc => decide (acc = expected)
+  | (s, v, n) :: rest, acc =>
+    decide (acc.size < expected.size) && symOk codeLen s && n == extraBits s && decide (v < 2 ^ n) &&
+      match stepRun acc s v with
+      | some next => runsOk codeLen expected rest next
+      | none => false
+
+/-- この表で `tokens` を書いてよいか -/
+def planOk (p : Plan) (tokens : Array Token) : Bool :=
+  decide (257 ≤ p.litLen.size) && decide (p.litLen.size ≤ 288) &&
+  decide (1 ≤ p.distLen.size) && decide (p.distLen.size ≤ 32) &&
+  decide (4 ≤ p.ncode) && decide (p.ncode ≤ 19) &&
+  (List.range' 0 p.ncode).all (fun i => decide (p.codeLen[codeOrder[i]!]! < 8)) &&
+  decide ((List.range' 0 p.ncode).foldl
+    (fun a i => a.set! codeOrder[i]! p.codeLen[codeOrder[i]!]!) (Array.replicate 19 0) = p.codeLen) &&
+  codeOk p.codeLen && codeOk p.litLen && codeOk p.distLen &&
+  symOk p.litLen 256 && tokens.all (tokenCoded p.litLen p.distLen) &&
+  runsOk p.codeLen (p.litLen ++ p.distLen) p.runs #[]
+
+/-- 符号長の記号 1 つと、その追加ビットを書く -/
+def writeRun (code codeLen : Array Nat) (w : Writer) (r : Nat × Nat × Nat) : Writer :=
+  w.put code[r.1]! codeLen[r.1]! |>.put r.2.1 r.2.2
+
+/-- 動的ハフマンの表を書く -/
+def writeTables (w : Writer) (p : Plan) : Writer :=
+  let w := w.put (p.litLen.size - 257) 5 |>.put (p.distLen.size - 1) 5 |>.put (p.ncode - 4) 4
+  let w := (List.range' 0 p.ncode).foldl (fun w i => w.put p.codeLen[codeOrder[i]!]! 3) w
+  p.runs.foldl (writeRun (canonical p.codeLen) p.codeLen) w
+
+/-- 位置 `p` から `n` バイトを、そのまま書く -/
+def writeBytes (data : ByteArray) : (p n : Nat) → Writer → Writer
+  | _, 0, w => w
+  | p, n + 1, w => writeBytes data (p + 1) n (w.put data[p]!.toNat 8)
+
+/-- `data` の `p..to_` を無圧縮ブロックで書く。65535 バイトを超える分は分ける -/
+def writeStored (data : ByteArray) (last p to_ : Nat) (w : Writer) : Writer :=
+  let n := min 65535 (to_ - p)
+  let w := w.put (if p + n = to_ then last else 0) 1 |>.put 0 2
+  let w := w.align.put n 16 |>.put (65535 - n) 16
+  let w := writeBytes data p n w
+  if p + n < to_ then writeStored data last (p + n) to_ w else w
+termination_by to_ - p
+
+/-- `tokens`（元データの `from_..to_`）を、無圧縮・固定・動的のうち短い形で書く -/
+def writeBlock (w : Writer) (data : ByteArray) (tokens : Array Token)
+    (from_ to_ : Nat) (last : Nat) : Writer :=
+  let plan := makePlan tokens
+  -- 追加ビット
+  let extra := tokens.foldl (fun n t =>
+    if t.back = 0 then n else n + lenExtra[codeFor lenBase t.len]! + distExtra[codeFor distBase t.back]!) 0
+  let cost (litLen distLen : Array Nat) : Nat := tokens.foldl (fun n t =>
+    if t.back = 0 then n + litLen[t.len]!
+    else n + litLen[257 + codeFor lenBase t.len]! + distLen[codeFor distBase t.back]!)
+    (extra + litLen[256]!)
+  let header := plan.runs.foldl (fun n r => n + plan.codeLen[r.1]! + r.2.2) (14 + 3 * plan.ncode)
+  let dynamic := header + cost plan.litLen plan.distLen
+  let fixed := cost fixedLitLengths fixedDistLengths
   let bytes := to_ - from_
   let stored := (bytes + 5 * (bytes / 65535 + 1)) * 8
-  let last := if final then 1 else 0
-  let mut w := w
   if stored < min dynamic fixed then
-    let mut p := from_
-    repeat
-      let n := min 65535 (to_ - p)
-      w := w.put (if p + n == to_ then last else 0) 1 |>.put 0 2
-      w := w.align |>.put n 16 |>.put (65535 - n) 16
-      for i in [p:p + n] do
-        w := w.put data[i]!.toNat 8
-      p := p + n
-    until p == to_
-    return w
-  if fixed ≤ dynamic then
-    w := w.put last 1 |>.put 1 2
-    return writeTokens w tokens start stop fixedLitLengths fixedDistLengths
-  w := w.put last 1 |>.put 2 2
-  w := w.put (nlit - 257) 5 |>.put (ndist - 1) 5 |>.put (ncode - 4) 4
-  for i in [0:ncode] do
-    w := w.put codeLen[codeOrder[i]!]! 3
-  let code := canonical codeLen
-  for (s, value, n) in runs do
-    w := w.put code[s]! codeLen[s]! |>.put value n
-  return writeTokens w tokens start stop litLen distLen
+    writeStored data last from_ to_ w
+  else if dynamic < fixed && planOk plan tokens then
+    writeBody (writeTables (w.put last 1 |>.put 2 2) plan) plan.litLen plan.distLen tokens
+  else
+    writeBody (w.put last 1 |>.put 1 2) fixedLitLengths fixedDistLengths tokens
 
 /-- 1 ブロックに入れるトークン数 -/
-private def blockTokens : Nat := 16384
+def blockTokens : Nat := 16384
 
-private def deflate (w : Writer) (data : ByteArray) : Writer := Id.run do
-  let tokens := tokenize data
-  let mut w := w
-  let mut start := 0
-  let mut from_ := 0
-  repeat
-    let stop := min tokens.size (start + blockTokens)
-    let mut to_ := from_
-    for k in [start:stop] do
-      let t := tokens[k]!
-      to_ := to_ + (if t.back == 0 then 1 else t.len)
-    w := writeBlock w data tokens start stop from_ to_ (stop == tokens.size)
-    start := stop
-    from_ := to_
-  until start == tokens.size
-  return w.align
+/-- トークンが表すバイト数 -/
+def tokenSize (t : Token) : Nat := if t.back = 0 then 1 else t.len
+
+def deflateBlocks (data : ByteArray) (tokens : Array Token) (start from_ : Nat) (w : Writer) : Writer :=
+  let chunk := tokens.extract start (start + blockTokens)
+  let to_ := chunk.foldl (fun n t => n + tokenSize t) from_
+  if tokens.size ≤ start + blockTokens then
+    writeBlock w data chunk from_ to_ 1
+  else
+    deflateBlocks data tokens (start + blockTokens) to_ (writeBlock w data chunk from_ to_ 0)
+termination_by tokens.size - start
+decreasing_by
+  simp only [blockTokens] at *
+  omega
 
 /-- zlib 形式（RFC 1950）で圧縮する -/
 def compress (data : ByteArray) : ByteArray :=
-  let w := deflate { out := ByteArray.empty.push 0x78 |>.push 0x9c } data
+  let w := (deflateBlocks data (tokenize data) 0 0
+    { out := ByteArray.empty.push 0x78 |>.push 0x9c }).align
   pushBe32 w.out (adler32 data)
 
 /-! ### 固定ハフマンだけで圧縮する -/
 
 /-- 全体を 1 つの固定ハフマンのブロックにする -/
 def deflateFixed (w : Writer) (data : ByteArray) : Writer :=
-  let lit := canonical fixedLitLengths
-  let dist := canonical fixedDistLengths
-  let w := w.put 1 1 |>.put 1 2
-  let w := (tokenize data).toList.foldl (writeToken lit fixedLitLengths dist fixedDistLengths) w
-  (w.put lit[256]! fixedLitLengths[256]!).align
+  (writeBody (w.put 1 1 |>.put 1 2) fixedLitLengths fixedDistLengths (tokenize data)).align
 
 /-- zlib 形式で、固定ハフマンだけを使って圧縮する -/
 def compressFixed (data : ByteArray) : ByteArray :=
