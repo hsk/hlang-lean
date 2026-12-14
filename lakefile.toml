@@ -17,3 +17,7 @@ root = "test.Main"
 [[lean_exe]]
 name = "codectool"
 root = "test.CodecTool"
+
+[[lean_exe]]
+name = "giftool"
+root = "tools.GifTool"

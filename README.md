@@ -16,6 +16,16 @@ PNG の読み書き（`Hlang/Png.lean`、インターレースは未対応）、
 `Hlang/PngProofs.lean` は、大きさが範囲内の画像なら PNG の `encode` が必ず成功し、`decode` すると元に戻ることを証明しています。
 圧縮結果が無圧縮の大きさ（元のデータとヘッダ・CRC）を超えないことも証明しています。
 
+GIF アニメは、次の道具で PNG の連番に分けたり、まとめたりできます。
+
+```sh
+lake exe giftool split 入力.gif 出力フォルダ
+lake exe giftool join 出力.gif --delay 10 --loop 0 出力フォルダ/frame_*.png
+```
+
+表示時間の単位は 1/100 秒で、`--delay 10,20,30` のようにフレームごとにも指定できます。
+`--loop 0` は無限に繰り返します。1 フレームの色が 256 色（透過ありなら 255 色）を超えると減色します。
+
 見つかった問題と修正、残っていることは [docs/zlib-image-notes.md](docs/zlib-image-notes.md) にあります。
 
 | 版 | 場所 |
