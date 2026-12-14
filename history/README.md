@@ -9,6 +9,8 @@
 | `Zlib.lzstep-out-of-bounds.lean` | 書き換えた直後の版。圧縮のたびに `PANIC: index out of bounds` が出る |
 | `Zlib.slow-compress.lean` | 往復の証明のために組み替えた直後の版。出力は同じで、圧縮が遅い（一様な乱数で約 1.4 倍） |
 | `Zlib.before-size-bound.lean` | 大きさの上限を証明する前の版（コミット `f6d39fc`）。表の検査に落ちると、無圧縮より長い固定ハフマンを選びうる |
+| `Dis.before-proofs.lean` | 逆アセンブラの往復の証明のために書き換える前の版（コミット `468ccff`） |
+| `Asm.before-dis-proofs.lean` | 同じく、アセンブラの書き換える前の版。番地の端をまたぐ相対ジャンプを組み立てられない |
 | `Png.before-proofs.lean` | PNG の往復の証明のために書き換える前の版。不具合はない |
 | `Gif.background-filled.lean` | 透過アニメを書き出すと、Pillow で背景が塗られる版 |
 

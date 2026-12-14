@@ -34,7 +34,8 @@ lake exe z80dis --zma --org 0x4000 --data 0x4100-0x4200 ファイル       # zma
 ```
 
 `--data` の範囲（終わりは含まない）は、命令として読まずに `db` にします。
-`lake test` は、すべての命令コードを逆アセンブルして組み立て直し、元のバイト列に戻ることを確かめます。
+`Hlang/DisProofs.lean` は、逆アセンブルした行を組み立て直すと元のバイナリになることを証明しています。
+証明した性質の一覧は [docs/disassembler-notes.md](docs/disassembler-notes.md) にあります。
 
 見つかった問題と修正、残っていることは [docs/zlib-image-notes.md](docs/zlib-image-notes.md) にあります。
 

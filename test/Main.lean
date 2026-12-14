@@ -33,6 +33,29 @@ def disRoundtrip : IO Bool := do
   IO.println s!"dis: 往復 {total} 命令、不一致 {bad}"
   return bad == 0 && total > 0
 
+/-- ラベルを付けた ZMA 出力の行を組み立て直すと、元のバイナリになることを確かめる
+（ラベルなしは `DisProofs` で証明している。ラベルありはテスト） -/
+def zmaRoundtrip : IO Bool := do
+  let mut seed := 12345
+  let mut bad := 0
+  let special : Array Nat := #[0xc3, 0xcd, 0x18, 0x20, 0x10, 0xdd, 0xfd, 0xed, 0xcb]
+  for trial in [0:200] do
+    let mut bytes := ByteArray.empty
+    for _ in [0:trial * 3 % 97] do
+      seed := (seed * 1103515245 + 12345) % 2147483648
+      let r := seed / 65536
+      bytes := bytes.push (UInt8.ofNat (if r % 3 == 0 then special[r / 3 % special.size]! else r))
+      -- 飛び先がときどき中に入るように、上位バイトを 0 にする
+      if r % 5 == 0 then bytes := (bytes.push (UInt8.ofNat (r % 64))).push 0
+    let org := if trial % 4 == 0 then 0x10000 - bytes.size else 0
+    let data := if trial % 3 == 0 then [(org + 2, org + 11)] else []
+    let ok := match assemble (Hlang.Dis.zmaLines bytes org data) (Int64.ofNat org) with
+      | .ok (bin, _) => bin == bytes
+      | .error _ => false
+    if !ok then bad := bad + 1
+  IO.println s!"zma: 往復 200 本、不一致 {bad}"
+  return bad == 0
+
 def main : IO UInt32 := do
   let text ← IO.FS.readFile "test/fixtures/instructions.tsv"
   let mut total := 0
@@ -50,4 +73,5 @@ def main : IO UInt32 := do
       IO.println s!"NG {src}: want {want}, got {got}"
   IO.println s!"asm: {total} 命令、不一致 {bad}"
   let dis ← disRoundtrip
-  return if bad == 0 && total > 0 && dis then 0 else 1
+  let zma ← zmaRoundtrip
+  return if bad == 0 && total > 0 && dis && zma then 0 else 1

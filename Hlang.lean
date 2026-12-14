@@ -6,3 +6,4 @@ import Hlang.Zlib
 import Hlang.Gif
 import Hlang.ZlibProofs
 import Hlang.PngProofs
+import Hlang.DisProofs
