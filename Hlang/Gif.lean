@@ -1,5 +1,5 @@
 import Std.Data.HashMap
-import Hlang.Zlib
+import Hlang.Lzw
 
 /-!
 GIF の読み書き（外部ライブラリなし）。アニメーションに対応する。
@@ -12,6 +12,8 @@ GIF の読み書き（外部ライブラリなし）。アニメーションに�
 -/
 
 namespace Hlang.Gif
+
+open Hlang.Lzw
 
 structure Frame where
   /-- 左上から行順に R, G, B, A。長さは `width * height * 4` -/
@@ -30,163 +32,43 @@ structure Animation where
 /-- 全フレームを合わせた画素数の上限（壊れたファイルで巨大な確保をしないため） -/
 def maxPixels : Nat := 1 <<< 26
 
-/-! ## LZW
-
-証明のために、ループは再帰で書く。ビット列の書き込みは zlib と同じものを使う。 -/
-
-/-- 下位ビットから詰めて読む。足りなければ `none` -/
-def readBitsAt (data : ByteArray) (pos : Nat) : Nat → Nat
-  | 0 => 0
-  | n + 1 => ((data[pos / 8]!.toNat >>> (pos % 8)) &&& 1) + 2 * readBitsAt data (pos + 1) n
-
-def readCode (data : ByteArray) (pos width : Nat) : Option Nat :=
-  if pos + width > data.size * 8 then none else some (readBitsAt data pos width)
-
-/-- `count` 画素に満たなければ 1 画素書き足す -/
-def emit (count : Nat) (out : ByteArray) (b : UInt8) : ByteArray :=
-  if out.size < count then out.push b else out
-
-/-- 符号の語を書き足す。`fuel` は符号の値より大きければ足りる -/
-def emitWord (count : Nat) (prefix_ : Array Nat) (suffix : Array UInt8) (clear : Nat) :
-    Nat → Nat → ByteArray → ByteArray
-  | 0, _, out => out
-  | fuel + 1, c, out =>
-    if c < clear then emit count out c.toUInt8
-    else emit count (emitWord count prefix_ suffix clear fuel prefix_[c]! out) suffix[c]!
-
-structure Dec where
-  /-- 符号ごとの (1 つ前の符号, 末尾の値, 先頭の値) -/
-  prefix_ : Array Nat
-  suffix : Array UInt8
-  first : Array UInt8
-  out : ByteArray
-  width : Nat
-  avail : Nat
-  old : Option Nat
-  pos : Nat
-
-/-- 1 回で 1 ビット以上読むので、`fuel` はビット数より大きければ足りる -/
-def decLoop (data : ByteArray) (minSize count : Nat) : Nat → Dec → Except String ByteArray
-  | 0, d => .ok d.out
-  | fuel + 1, ⟨prefix_, suffix, first, out, width, avail, old, pos⟩ =>
-    let clear := 1 <<< minSize
-    if count ≤ out.size then .ok out else
-    match readCode data pos width with
-    | none => .ok out
-    | some code =>
-      let pos := pos + width
-      if code == clear + 1 then .ok out
-      else if code == clear then
-        decLoop data minSize count fuel
-          ⟨prefix_, suffix, first, out, minSize + 1, clear + 2, none, pos⟩
-      else if code > avail || (old.isNone && code ≥ clear) then .error "LZW の符号が不正"
-      else
-        match old with
-        | none =>
-          decLoop data minSize count fuel
-            ⟨prefix_, suffix, first, emitWord count prefix_ suffix clear 4097 code out, width, avail, some code, pos⟩
-        | some o =>
-          if avail < 4096 then
-            let head := first[o]!
-            -- code == avail は、いま作る語そのもの
-            let last := if code == avail then head else first[code]!
-            let prefix_ := prefix_.set! avail o
-            let first := first.set! avail head
-            let suffix := suffix.set! avail last
-            let next := avail + 1
-            let width' := if next == 1 <<< width && width < 12 then width + 1 else width
-            decLoop data minSize count fuel
-              ⟨prefix_, suffix, first, emitWord count prefix_ suffix clear 4097 code out, width', next, some code, pos⟩
-          else if code ≥ 4096 then .error "LZW の符号が不正"
-          else
-            decLoop data minSize count fuel
-              ⟨prefix_, suffix, first, emitWord count prefix_ suffix clear 4097 code out, width, avail, some code, pos⟩
-
-def decInit (minSize count : Nat) : Dec :=
-  { prefix_ := Array.replicate 4096 0
-    suffix := Array.ofFn (n := 4096) fun i => i.val.toUInt8
-    first := Array.ofFn (n := 4096) fun i => i.val.toUInt8
-    out := ByteArray.emptyWithCapacity count
-    width := minSize + 1, avail := (1 <<< minSize) + 2, old := none, pos := 0 }
-
-/-- `count` 画素ぶんの色番号を取り出す -/
-def lzwDecode (data : ByteArray) (minSize count : Nat) : Except String ByteArray := do
-  if minSize < 1 || minSize > 8 then throw "LZW の最小符号長が不正"
-  let out ← decLoop data minSize count (data.size * 8 + 1) (decInit minSize count)
-  if out.size < count then throw "画素データが足りない"
-  return out
-
-structure Enc where
-  w : Zlib.Writer
-  /-- 語の符号 * 256 + 次の値 → 符号 -/
-  table : Std.HashMap Nat Nat
-  next : Nat
-  width : Nat
-  cur : Nat
-
-def encStep (minSize : Nat) : Enc → Nat → Enc
-  | ⟨w, table, next, width, cur⟩, k =>
-    let clear := 1 <<< minSize
-    let key := cur * 256 + k
-    match table[key]? with
-    | some code => ⟨w, table, next, width, code⟩
-    | none =>
-      let w := w.put cur width
-      -- 読む側の表は 1 つ遅れて増えるので、超えてから幅を広げる
-      let width' := if next + 1 > 1 <<< width && width < 12 then width + 1 else width
-      if next + 1 == 4096 then ⟨w.put clear width', {}, clear + 2, minSize + 1, k⟩
-      else ⟨w, table.insert key next, next + 1, width', k⟩
-
-def encLoop (pixels : ByteArray) (minSize i : Nat) (e : Enc) : Enc :=
-  if h : i < pixels.size then encLoop pixels minSize (i + 1) (encStep minSize e pixels[i].toNat) else e
-termination_by pixels.size - i
-
-def encInit (minSize first : Nat) : Enc :=
-  let clear := 1 <<< minSize
-  { w := Zlib.Writer.put { out := .empty } clear (minSize + 1), table := {}, next := clear + 2,
-    width := minSize + 1, cur := first }
-
-def encFinish (minSize : Nat) (e : Enc) : ByteArray :=
-  let w := e.w.put e.cur e.width
-  let width := if e.next == 1 <<< e.width && e.width < 12 then e.width + 1 else e.width
-  (w.put ((1 <<< minSize) + 1) width).align.out
-
-/-- `pixels` は空でなく、値は `2 ^ minSize` 未満であること -/
-def lzwEncode (pixels : ByteArray) (minSize : Nat) : ByteArray :=
-  encFinish minSize (encLoop pixels minSize 1 (encInit minSize pixels[0]!.toNat))
+/-- `i` から `n` の手前まで `f` を重ねる。末尾再帰なので、大きな `n` でもスタックを使わない -/
+@[specialize] def iter {α} (f : α → Nat → α) (n i : Nat) (a : α) : α :=
+  if i < n then iter f n (i + 1) (f a i) else a
+termination_by n - i
 
 /-! ## 読み込み -/
 
-private structure Reader where
+structure Reader where
   data : ByteArray
   pos : Nat := 0
 
-private abbrev M := StateT Reader (Except String)
+abbrev M := StateT Reader (Except String)
 
-private def byte : M Nat := do
+def byte : M Nat := do
   let r ← get
   if r.pos ≥ r.data.size then throw "ファイルが途中で終わっている"
   set { r with pos := r.pos + 1 }
   return r.data[r.pos]!.toNat
 
-private def word : M Nat := do
+def word : M Nat := do
   let lo ← byte
   return lo + 256 * (← byte)
 
-private def take (n : Nat) : M ByteArray := do
+def take (n : Nat) : M ByteArray := do
   let r ← get
   if r.pos + n > r.data.size then throw "ファイルが途中で終わっている"
   set { r with pos := r.pos + n }
   return r.data.extract r.pos (r.pos + n)
 
-/-- 長さ 0 で終わるサブブロックの並びをつなげる -/
-private def subBlocks : M ByteArray := do
-  let mut out := ByteArray.empty
-  repeat
+/-- 長さ 0 で終わるサブブロックの並びをつなげる。`fuel` はファイルの大きさより大きければ足りる -/
+def subBlocksGo : Nat → ByteArray → M ByteArray
+  | 0, out => pure out
+  | fuel + 1, out => do
     let n ← byte
-    if n == 0 then break
-    out := out.append (← take n)
-  return out
+    if n == 0 then pure out else subBlocksGo fuel (out.append (← take n))
+
+def subBlocks : M ByteArray := do subBlocksGo ((← get).data.size + 1) .empty
 
 /-- インターレースされた i 番目の行が、画像の何行目か -/
 private def interlacedRows (height : Nat) : Array Nat := Id.run do
@@ -198,7 +80,105 @@ private def interlacedRows (height : Nat) : Array Nat := Id.run do
       y := y + step
   return rows
 
-private def parse : M Animation := do
+/-- 画像 1 枚の置き場所と色 -/
+structure Picture where
+  width : Nat
+  height : Nat
+  left : Nat
+  top : Nat
+  w : Nat
+  h : Nat
+  rows : Array Nat
+  palette : ByteArray
+  transparent : Option Nat
+  pixels : ByteArray
+
+/-- 画像の `i` 番目の画素を、画面に重ねる -/
+@[inline] def drawPixel (p : Picture) (i : Nat) (canvas : ByteArray) : Except String ByteArray :=
+  let row := i / p.w
+  let x := i % p.w
+  let y := p.top + (if p.rows.isEmpty then row else p.rows[row]!)
+  let index := p.pixels[i]!.toNat
+  if p.transparent != some index && p.left + x < p.width && y < p.height then
+    if 3 * index + 2 ≥ p.palette.size then .error "色番号が範囲外"
+    else
+      let at_ := (y * p.width + p.left + x) * 4
+      .ok ((((canvas.set! at_ p.palette[3 * index]!).set! (at_ + 1) p.palette[3 * index + 1]!).set!
+        (at_ + 2) p.palette[3 * index + 2]!).set! (at_ + 3) 255)
+  else .ok canvas
+
+def draw (p : Picture) (canvas : ByteArray) : Except String ByteArray :=
+  iter (fun r i => match r with
+    | .ok c => drawPixel p i c
+    | e => e) (p.w * p.h) 0 (.ok canvas)
+
+/-- 消去方法 2: 画像の範囲を透明にする -/
+def clearRect (width height left top w h : Nat) (canvas : ByteArray) : ByteArray :=
+  iter (fun c y =>
+    iter (fun c x =>
+      iter (fun c k => c.set! ((y * width + x) * 4 + k) 0) 4 0 c) (min (left + w) width) left c)
+    (min (top + h) height) top canvas
+
+structure State where
+  canvas : ByteArray
+  frames : Array Frame := #[]
+  loop : Option Nat := none
+  -- 直前の Graphic Control Extension の内容。次の画像 1 枚にだけ効く
+  delay : Nat := 0
+  disposal : Nat := 0
+  transparent : Option Nat := none
+
+/-- 拡張ブロック（`0x21` の後ろ） -/
+def extension (st : State) : M State := do
+  let label ← byte
+  let first ← byte
+  if first == 0 then return st
+  let block ← take first
+  let rest ← subBlocks
+  if label == 0xf9 && block.size == 4 then
+    return { st with
+      disposal := (block[0]!.toNat >>> 2) &&& 7
+      delay := block[1]!.toNat + 256 * block[2]!.toNat
+      transparent := if block[0]! &&& 1 != 0 then some block[3]!.toNat else none }
+  else if label == 0xff && (block.data == "NETSCAPE2.0".toUTF8.data
+      || block.data == "ANIMEXTS1.0".toUTF8.data) && rest.size ≥ 3 && rest[0]! == 1 then
+    return { st with loop := some (rest[1]!.toNat + 256 * rest[2]!.toNat) }
+  else return st
+
+/-- 画像ブロック（`0x2c` の後ろ） -/
+def image (width height : Nat) (global : ByteArray) (st : State) : M State := do
+  let left ← word
+  let top ← word
+  let w ← word
+  let h ← word
+  let flags ← byte
+  let palette ← if flags &&& 0x80 != 0 then take (3 <<< ((flags &&& 7) + 1)) else pure global
+  let minSize ← byte
+  let data ← subBlocks
+  if w * h > maxPixels || (st.frames.size + 1) * width * height > maxPixels then
+    throw "画像が大きすぎる"
+  let pixels ← lzwDecode data minSize (w * h)
+  let ⟨canvas, frames, loop, delay, disposal, transparent⟩ := st
+  let saved := if disposal == 3 then some canvas else none
+  let rows := if flags &&& 0x40 != 0 then interlacedRows h else #[]
+  let canvas ← draw ⟨width, height, left, top, w, h, rows, palette, transparent, pixels⟩ canvas
+  let frames := frames.push { rgba := canvas, delay }
+  let canvas :=
+    if disposal == 2 then clearRect width height left top w h canvas
+    else saved.getD canvas
+  return { canvas, frames, loop }
+
+/-- ブロックを順に読む。`fuel` はファイルの大きさより大きければ足りる -/
+def blocks (width height : Nat) (global : ByteArray) : Nat → State → M State
+  | 0, _ => throw "知らないブロックがある"
+  | fuel + 1, st => do
+    match ← byte with
+    | 0x3b => return st
+    | 0x21 => blocks width height global fuel (← extension st)
+    | 0x2c => blocks width height global fuel (← image width height global st)
+    | _ => throw "知らないブロックがある"
+
+def parse : M Animation := do
   let magic ← take 6
   if magic.data != "GIF89a".toUTF8.data && magic.data != "GIF87a".toUTF8.data then throw "GIF ではない"
   let width ← word
@@ -208,68 +188,10 @@ private def parse : M Animation := do
   let _aspect ← byte
   if width == 0 || height == 0 || width * height > maxPixels then throw "画像の大きさが範囲外"
   let global ← if flags &&& 0x80 != 0 then take (3 <<< ((flags &&& 7) + 1)) else pure .empty
-  let mut canvas := ByteArray.mk (Array.replicate (width * height * 4) 0)
-  let mut frames : Array Frame := #[]
-  let mut loop : Option Nat := none
-  -- 直前の Graphic Control Extension の内容。次の画像 1 枚にだけ効く
-  let mut delay := 0
-  let mut disposal := 0
-  let mut transparent : Option Nat := none
-  repeat
-    match ← byte with
-    | 0x3b => break
-    | 0x21 =>
-      let label ← byte
-      let first ← byte
-      if first == 0 then continue
-      let block ← take first
-      let rest ← subBlocks
-      if label == 0xf9 && block.size == 4 then
-        disposal := (block[0]!.toNat >>> 2) &&& 7
-        delay := block[1]!.toNat + 256 * block[2]!.toNat
-        transparent := if block[0]! &&& 1 != 0 then some block[3]!.toNat else none
-      else if label == 0xff && (block.data == "NETSCAPE2.0".toUTF8.data
-          || block.data == "ANIMEXTS1.0".toUTF8.data) && rest.size ≥ 3 && rest[0]! == 1 then
-        loop := some (rest[1]!.toNat + 256 * rest[2]!.toNat)
-    | 0x2c =>
-      let left ← word
-      let top ← word
-      let w ← word
-      let h ← word
-      let flags ← byte
-      let palette ← if flags &&& 0x80 != 0 then take (3 <<< ((flags &&& 7) + 1)) else pure global
-      let minSize ← byte
-      let data ← subBlocks
-      if w * h > maxPixels || (frames.size + 1) * width * height > maxPixels then
-        throw "画像が大きすぎる"
-      let pixels ← lzwDecode data minSize (w * h)
-      let saved := if disposal == 3 then some canvas else none
-      let rows := if flags &&& 0x40 != 0 then interlacedRows h else #[]
-      for row in [0:h] do
-        let y := top + (if rows.isEmpty then row else rows[row]!)
-        for x in [0:w] do
-          let index := pixels[row * w + x]!.toNat
-          if transparent != some index && left + x < width && y < height then
-            if 3 * index + 2 ≥ palette.size then throw "色番号が範囲外"
-            let at_ := (y * width + left + x) * 4
-            canvas := canvas.set! at_ palette[3 * index]!
-            canvas := canvas.set! (at_ + 1) palette[3 * index + 1]!
-            canvas := canvas.set! (at_ + 2) palette[3 * index + 2]!
-            canvas := canvas.set! (at_ + 3) 255
-      frames := frames.push { rgba := canvas, delay }
-      if disposal == 2 then
-        for y in [top:min (top + h) height] do
-          for x in [left:min (left + w) width] do
-            for c in [0:4] do
-              canvas := canvas.set! ((y * width + x) * 4 + c) 0
-      else if let some previous := saved then
-        canvas := previous
-      delay := 0
-      disposal := 0
-      transparent := none
-    | _ => throw "知らないブロックがある"
-  if frames.isEmpty then throw "画像がない"
-  return { width, height, frames, loop }
+  let canvas := ByteArray.mk (Array.replicate (width * height * 4) 0)
+  let st ← blocks width height global ((← get).data.size + 1) { canvas }
+  if st.frames.isEmpty then throw "画像がない"
+  return { width, height, frames := st.frames, loop := st.loop }
 
 def decode (file : ByteArray) : Except String Animation :=
   (·.1) <$> parse.run { data := file }
@@ -277,9 +199,9 @@ def decode (file : ByteArray) : Except String Animation :=
 /-! ## 減色 -/
 
 /-- 色（0xRRGGBB）と画素数 -/
-private abbrev Count := Nat × Nat
+abbrev Count := Nat × Nat
 
-private def channel (color c : Nat) : Nat := (color >>> (16 - 8 * c)) &&& 0xff
+def channel (color c : Nat) : Nat := (color >>> (16 - 8 * c)) &&& 0xff
 
 /-- 幅が最も広い成分と、その幅 -/
 private def widest (box : Array Count) : Nat × Nat := Id.run do
@@ -318,113 +240,129 @@ private def medianCut (colors : Array Count) (limit : Nat) : Array (Array Count)
     boxes := boxes.push (score high, high)
   return boxes.map (·.2)
 
+/-- 画面の `(x, y)` の色。透明なら `none` -/
+@[inline] def color (rgba : ByteArray) (width x y : Nat) : Option Nat :=
+  let i := (y * width + x) * 4
+  if rgba[i + 3]! < 128 then none
+  else some (rgba[i]!.toNat <<< 16 ||| rgba[i+1]!.toNat <<< 8 ||| rgba[i+2]!.toNat)
+
+/-- 色ごとの画素数 -/
+@[inline] def countColors (n : Nat) (col : Nat → Option Nat) : Std.HashMap Nat Nat :=
+  iter (fun m i => match col i with
+    | some c => m.insert c (m.getD c 0 + 1)
+    | none => m) n 0 {}
+
+@[inline] def anyClear (n : Nat) (col : Nat → Option Nat) : Bool :=
+  iter (fun b i => b || (col i).isNone) n 0 false
+
+/-- まとめた色の平均 -/
+def average (box : Array Count) (c : Nat) : UInt8 :=
+  let total := box.foldl (· + ·.2) 0
+  let sum := box.foldl (fun s (color, n) => s + channel color c * n) 0
+  ((sum + total / 2) / total).toUInt8
+
+def paletteOf (boxes : Array (Array Count)) : ByteArray :=
+  iter (fun p i =>
+    let box := boxes[i]!
+    ((p.push (average box 0)).push (average box 1)).push (average box 2)) boxes.size 0 .empty
+
+def tableOf (boxes : Array (Array Count)) : Std.HashMap Nat Nat :=
+  iter (fun t i => boxes[i]!.foldl (fun t x => t.insert x.1 i) t) boxes.size 0 {}
+
+/-- 色番号の列。透明な画素は `clearIndex` -/
+@[inline] def indices (n : Nat) (col : Nat → Option Nat) (table : Std.HashMap Nat Nat) (clearIndex : Nat) :
+    ByteArray :=
+  iter (fun p i =>
+    let k := match col i with
+      | some c => table.getD c 0
+      | none => clearIndex
+    p.push k.toUInt8) n 0 (ByteArray.emptyWithCapacity n)
+
 /-- 矩形内の画素を色番号にする。`reserve` なら透明な画素がなくても透過色を作る。`(色表の RGB, 色番号の列, 透過色の番号)` -/
-private def index (rgba : ByteArray) (width left top w h : Nat) (reserve : Bool) :
-    ByteArray × ByteArray × Option Nat := Id.run do
-  let color (x y : Nat) : Option Nat :=
-    let i := ((top + y) * width + left + x) * 4
-    if rgba[i + 3]! < 128 then none
-    else some (rgba[i]!.toNat <<< 16 ||| rgba[i+1]!.toNat <<< 8 ||| rgba[i+2]!.toNat)
-  let mut counts : Std.HashMap Nat Nat := {}
-  let mut clear := reserve  -- 透過色の番号を必ず確保する
-  for y in [0:h] do
-    for x in [0:w] do
-      match color x y with
-      | some c => counts := counts.insert c (counts.getD c 0 + 1)
-      | none => clear := true
-  let colors := counts.toArray.qsort fun a b => a.1 < b.1
+def index (rgba : ByteArray) (width left top w h : Nat) (reserve : Bool) :
+    ByteArray × ByteArray × Option Nat :=
+  let col := fun i => color rgba width (left + i % w) (top + i / w)
+  let counts := countColors (w * h) col
+  let clear := reserve || anyClear (w * h) col  -- 透過色の番号を必ず確保する
+  let colors := (counts.toList.mergeSort fun a b => decide (a.1 ≤ b.1)).toArray
   let limit := if clear then 255 else 256
   let boxes := if colors.size ≤ limit then colors.map (#[·]) else medianCut colors limit
-  let mut palette := ByteArray.empty
-  let mut table : Std.HashMap Nat Nat := {}
-  for i in [0:boxes.size] do
-    let box := boxes[i]!
-    let total := box.foldl (· + ·.2) 0
-    for c in [0:3] do
-      let sum := box.foldl (fun s (color, n) => s + channel color c * n) 0
-      palette := palette.push ((sum + total / 2) / total).toUInt8
-    for (color, _) in box do
-      table := table.insert color i
+  let palette := paletteOf boxes
   let transparent := if clear then some boxes.size else none
-  if clear then palette := palette.push 0 |>.push 0 |>.push 0
-  let mut pixels := ByteArray.emptyWithCapacity (w * h)
-  for y in [0:h] do
-    for x in [0:w] do
-      let i := match color x y with
-        | some c => table.getD c 0
-        | none => boxes.size
-      pixels := pixels.push i.toUInt8
-  return (palette, pixels, transparent)
+  let palette := if clear then ((palette.push 0).push 0).push 0 else palette
+  (palette, indices (w * h) col (tableOf boxes) boxes.size, transparent)
 
 /-! ## 書き出し -/
 
-private def pushWord (b : ByteArray) (v : Nat) : ByteArray :=
+def pushWord (b : ByteArray) (v : Nat) : ByteArray :=
   b.push v.toUInt8 |>.push (v >>> 8).toUInt8
 
 /-- 2 枚の画面で違う画素を囲む矩形 `(left, top, width, height)`。同じなら 1 画素 -/
-private def changed (a b : ByteArray) (width height : Nat) : Nat × Nat × Nat × Nat := Id.run do
-  let mut x0 := width
-  let mut y0 := height
-  let mut x1 := 0
-  let mut y1 := 0
-  for y in [0:height] do
-    for x in [0:width] do
-      let i := (y * width + x) * 4
-      if a[i]! != b[i]! || a[i+1]! != b[i+1]! || a[i+2]! != b[i+2]! then
-        x0 := min x0 x
-        y0 := min y0 y
-        x1 := max x1 (x + 1)
-        y1 := max y1 (y + 1)
-  if x1 == 0 then return (0, 0, 1, 1)
-  return (x0, y0, x1 - x0, y1 - y0)
+def changed (a b : ByteArray) (width height : Nat) : Nat × Nat × Nat × Nat :=
+  let (x0, y0, x1, y1) := iter (fun (x0, y0, x1, y1) p =>
+    let i := p * 4
+    if a[i]! != b[i]! || a[i+1]! != b[i+1]! || a[i+2]! != b[i+2]! then
+      (min x0 (p % width), min y0 (p / width), max x1 (p % width + 1), max y1 (p / width + 1))
+    else (x0, y0, x1, y1)) (width * height) 0 (width, height, 0, 0)
+  if x1 == 0 then (0, 0, 1, 1) else (x0, y0, x1 - x0, y1 - y0)
 
-private def opaque_ (rgba : ByteArray) : Bool := Id.run do
-  for i in [0:rgba.size / 4] do
-    if rgba[4 * i + 3]! < 128 then return false
-  return true
+def opaque_ (rgba : ByteArray) : Bool :=
+  iter (fun b i => b && !decide (rgba[4 * i + 3]! < 128)) (rgba.size / 4) 0 true
 
-def encode (anim : Animation) : Except String ByteArray := do
-  let { width, height, frames, loop } := anim
-  if width == 0 || height == 0 || width > 65535 || height > 65535
-      || width * height * frames.size > maxPixels then throw "画像の大きさが範囲外"
-  if frames.isEmpty then throw "フレームがない"
-  if frames.any (·.rgba.size != width * height * 4) then throw "画素データの長さが合わない"
-  if frames.any (·.delay > 65535) || loop.any (· > 65535) then throw "表示時間か繰り返し回数が範囲外"
-  -- 透過があると差分を重ねられないので、毎回全体を描いて消す
-  let solid := frames.all (opaque_ ·.rgba)
-  let mut out := "GIF89a".toUTF8
-  out := pushWord (pushWord out width) height |>.push 0 |>.push 0 |>.push 0
-  if let some n := loop then
-    out := out.push 0x21 |>.push 0xff |>.push 11 |>.append "NETSCAPE2.0".toUTF8
+/-- 色表の番号に要るビット数。色は 256 以下 -/
+def bitsFor (n : Nat) : Nat → Nat → Nat
+  | 0, bits => bits
+  | fuel + 1, bits => if 1 <<< bits < n then bitsFor n fuel (bits + 1) else bits
+
+/-- 255 バイトずつに区切って、長さ 0 で終える -/
+def chunks (data : ByteArray) (p : Nat) (out : ByteArray) : ByteArray :=
+  if p < data.size then
+    let n := min 255 (data.size - p)
+    chunks data (p + n) ((out.push n.toUInt8).append (data.extract p (p + n)))
+  else out.push 0
+termination_by data.size - p
+
+/-- `i` 番目のフレームのバイト列 -/
+def frameBytes (width height : Nat) (solid : Bool) (frames : Array Frame) (i : Nat) : ByteArray :=
+  let frame := frames[i]!
+  let (left, top, w, h) :=
+    if solid && decide (i > 0) then changed frames[i-1]!.rgba frame.rgba width height
+    else (0, 0, width, height)
+  let (palette, pixels, transparent) := index frame.rgba width left top w h (!solid)
+  let bits := bitsFor (palette.size / 3) 8 1
+  let disposal := if solid then 1 else 2
+  let out := ByteArray.empty |>.push 0x21 |>.push 0xf9 |>.push 4
+    |>.push (disposal * 4 + (if transparent.isSome then 1 else 0)).toUInt8
+  let out := pushWord out frame.delay |>.push (transparent.getD 0).toUInt8 |>.push 0
+  let out := out.push 0x2c
+  let out := pushWord (pushWord (pushWord (pushWord out left) top) w) h
+  let out := out.push (0x80 + bits - 1).toUInt8 |>.append palette
+  let out := out.append ⟨Array.replicate ((3 <<< bits) - palette.size) 0⟩
+  let minSize := max 2 bits
+  let out := out.push minSize.toUInt8
+  chunks (lzwEncode pixels minSize) 0 out
+
+def header (width height : Nat) (loop : Option Nat) : ByteArray :=
+  let out := pushWord (pushWord "GIF89a".toUTF8 width) height |>.push 0 |>.push 0 |>.push 0
+  match loop with
+  | some n =>
+    let out := out.push 0x21 |>.push 0xff |>.push 11 |>.append "NETSCAPE2.0".toUTF8
       |>.push 3 |>.push 1
-    out := pushWord out n |>.push 0
-  for i in [0:frames.size] do
-    let frame := frames[i]!
-    let (left, top, w, h) :=
-      if solid && i > 0 then changed frames[i-1]!.rgba frame.rgba width height
-      else (0, 0, width, height)
-    let (palette, pixels, transparent) := index frame.rgba width left top w h (!solid)
-    let mut bits := 1
-    while 1 <<< bits < palette.size / 3 do
-      bits := bits + 1
-    let disposal := if solid then 1 else 2
-    out := out.push 0x21 |>.push 0xf9 |>.push 4
-      |>.push (disposal * 4 + (if transparent.isSome then 1 else 0)).toUInt8
-    out := pushWord out frame.delay |>.push (transparent.getD 0).toUInt8 |>.push 0
-    out := out.push 0x2c
-    out := pushWord (pushWord (pushWord (pushWord out left) top) w) h
-    out := out.push (0x80 + bits - 1).toUInt8 |>.append palette
-    for _ in [palette.size:3 <<< bits] do
-      out := out.push 0
-    let minSize := max 2 bits
-    out := out.push minSize.toUInt8
-    let data := lzwEncode pixels minSize
-    let mut p := 0
-    while p < data.size do
-      let n := min 255 (data.size - p)
-      out := out.push n.toUInt8 |>.append (data.extract p (p + n))
-      p := p + n
-    out := out.push 0
-  return out.push 0x3b
+    pushWord out n |>.push 0
+  | none => out
+
+def encode (anim : Animation) : Except String ByteArray :=
+  let { width, height, frames, loop := repeats } := anim
+  if width == 0 || height == 0 || width > 65535 || height > 65535
+      || width * height * frames.size > maxPixels then .error "画像の大きさが範囲外"
+  else if frames.isEmpty then .error "フレームがない"
+  else if frames.any (·.rgba.size != width * height * 4) then .error "画素データの長さが合わない"
+  else if frames.any (·.delay > 65535) || repeats.any (· > 65535) then .error "表示時間か繰り返し回数が範囲外"
+  else
+    -- 透過があると差分を重ねられないので、毎回全体を描いて消す
+    let solid := frames.all (opaque_ ·.rgba)
+    let out := iter (fun out i => out.append (frameBytes width height solid frames i))
+      frames.size 0 (header width height repeats)
+    .ok (out.push 0x3b)
 
 end Hlang.Gif
