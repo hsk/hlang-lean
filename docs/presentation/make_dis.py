@@ -179,22 +179,23 @@ def duration(path):
         ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path]))
 
 
-def main():
-    slides = [slide(draw) for _, draw, _, _ in TALK]
-    slides[0].save(os.path.join(HERE, 'dis-slides.pdf'), save_all=True,
+def build(talk, prefix, heading, script):
+    """talk からスライド、台本、動画（{prefix}-slides.pdf など）を作る。make_gif.py も使う"""
+    slides = [slide(draw) for _, draw, _, _ in talk]
+    slides[0].save(os.path.join(HERE, f'{prefix}-slides.pdf'), save_all=True,
                    append_images=slides[1:], resolution=150)
-    md = ['# Lean で Z80 の逆アセンブラ: 組み立て直すと元に戻る、を証明する', '',
-          'このファイルは `make_dis.py` が生成します。直すときは `make_dis.py` を直してください。',
+    md = [f'# {heading}', '',
+          f'このファイルは `{script}` が生成します。直すときは `{script}` を直してください。',
           '★ の付いた場面が、短い版の動画に入ります。', '']
-    for i, (head, _, short, lines) in enumerate(TALK, 1):
+    for i, (head, _, short, lines) in enumerate(talk, 1):
         md += [f'## {i}. {head}{" ★" if short else ""}', ''] + [spoken(x)[0] for x in lines] + ['']
-    with open(os.path.join(HERE, 'dis-talk.md'), 'w', encoding='utf-8') as f:
+    with open(os.path.join(HERE, f'{prefix}-talk.md'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(md))
     if '--no-video' in sys.argv:
         return
     with tempfile.TemporaryDirectory() as tmp:
         all_parts, short_parts, n = [], [], 0
-        for base, (_, _, short, lines) in zip(slides, TALK):
+        for base, (_, _, short, lines) in zip(slides, talk):
             for line in lines:
                 caption, reading = spoken(line)
                 aiff, png, mp4 = (os.path.join(tmp, f'{n}.{e}') for e in ('aiff', 'png', 'mp4'))
@@ -220,11 +221,15 @@ def main():
                 if short:
                     short_parts.append(mp4)
                 n += 1
-        concat(short_parts, tmp, 'dis-proof.mp4')
-        concat(all_parts, tmp, 'dis-proof-long.mp4')
-    for name in ('dis-proof.mp4', 'dis-proof-long.mp4'):
+        concat(short_parts, tmp, f'{prefix}-proof.mp4')
+        concat(all_parts, tmp, f'{prefix}-proof-long.mp4')
+    for name in (f'{prefix}-proof.mp4', f'{prefix}-proof-long.mp4'):
         p = os.path.join(HERE, name)
         print(f'{name}: {duration(p):.1f} 秒, {os.path.getsize(p) / 1e6:.1f} MB')
+
+
+def main():
+    build(TALK, 'dis', 'Lean で Z80 の逆アセンブラ: 組み立て直すと元に戻る、を証明する', 'make_dis.py')
 
 
 if __name__ == '__main__':
