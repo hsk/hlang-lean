@@ -35,7 +35,7 @@ def P.run {α : Type} (rd : Nat → Option UInt8) : P α → Nat → Option (α 
   | .read k, pc =>
     match rd pc with
     | none => none
-    | some b => (P.run rd (k b) (pc + 1)).map fun (a, n) => (a, n + 1)
+    | some b => (P.run rd (k b) (pc + 1)).map fun p => (p.1, p.2 + 1)
 
 /-- 読み取りの状態。`ix` は前置された IX/IY、`used` はそれが効いたか -/
 structure St where
@@ -231,6 +231,46 @@ def dis (rd : Nat → Option UInt8) (pc : Nat) : Line × Nat :=
   match (instruction.run {}).run rd pc with
   | some ((line, _), len) => (relocate (fun d => (Int64.ofNat (pc + len) + d) &&& 0xffff) line, len)
   | none => (.db [.num (Int64.ofNat ((rd pc).map (·.toNat) |>.getD 0))], 1)
+
+/-! ## 実行を速くする
+
+1 バイト目ごとの木を、先に 256 個作っておく。オペランドのない命令は、読むだけで済む。
+`dis` と等しいことを証明して `@[csimp]` で差し替えるので、`dis` についての定理はそのまま使える。 -/
+
+/-- 1 バイト目が `b` のときの続きの木 -/
+def afterFirst (b : UInt8) : P (Line × St) :=
+  match instruction.run {} with
+  | .read k => k b
+  | t => t
+
+def firstByte : Array (P (Line × St)) := Array.ofFn (n := 256) fun i => afterFirst (UInt8.ofNat i.val)
+
+def disFast (rd : Nat → Option UInt8) (pc : Nat) : Line × Nat :=
+  let found : Option ((Line × St) × Nat) := match rd pc with
+    | none => none
+    | some b => ((firstByte.getD b.toNat .fail).run rd (pc + 1)).map fun p => (p.1, p.2 + 1)
+  match found with
+  | some ((line, _), len) => (relocate (fun d => (Int64.ofNat (pc + len) + d) &&& 0xffff) line, len)
+  | none => (.db [.num (Int64.ofNat ((rd pc).map (·.toNat) |>.getD 0))], 1)
+
+@[csimp] theorem dis_eq_disFast : @dis = @disFast := by
+  funext rd pc
+  have h : (instruction.run {}).run rd pc = (match rd pc with
+      | none => none
+      | some b => ((firstByte.getD b.toNat .fail).run rd (pc + 1)).map fun p => (p.1, p.2 + 1)) := by
+    have t : instruction.run {} = .read afterFirst := rfl
+    rw [t, P.run]
+    cases rd pc with
+    | none => rfl
+    | some b =>
+      have e : firstByte.getD b.toNat .fail = afterFirst b := by
+        have hb : b.toNat < firstByte.size := by
+          simp only [firstByte, Array.size_ofFn]; exact b.toNat_lt
+        rw [Array.getD, dite_eq_left hb]
+        simp [firstByte]
+      simp only [e]
+  unfold dis disFast
+  rw [h]
 
 /-! ## 一覧 -/
 
