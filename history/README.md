@@ -22,3 +22,4 @@
 不具合のある版を `Hlang/` の対応するファイルと差し替えると、`test/check_codecs.py` が失敗します
 （`Zlib.lzstep-out-of-bounds.lean` は `compressFixed` がない版なので、
 `test/CodecTool.lean` の呼び出しを `compress` に変え、`Hlang/ZlibProofs.lean` の import を外す必要があります）。
+| `Gif.before-proofs.lean` | GIF の LZW の証明のために書き換える前の版（コミット `d21c50a`）。出力は同じ |
