@@ -18,3 +18,6 @@ import Hlang.PngStep
 import Hlang.PngStepProofs
 import Hlang.Optimal
 import Hlang.OptimalTable
+import Hlang.Bmp
+import Hlang.BmpSpec
+import Hlang.BmpProofs
