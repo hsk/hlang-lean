@@ -39,6 +39,9 @@ lake exe z80dis --zma --org 0x4000 --data 0x4100-0x4200 ファイル       # zma
 
 見つかった問題と修正、残っていることは [docs/zlib-image-notes.md](docs/zlib-image-notes.md) にあります。
 
+SWI-Prolog で書いた zlib・PNG（`others/prolog/`）と、PNG・zlib の仕様を Prolog の節と Lean の `inductive` で
+書いて実装が満たすことを証明した記録は [docs/png-spec.md](docs/png-spec.md) にあります。
+
 | 版 | 場所 |
 |---|---|
 | Lean | `Hlang/Asm.lean` |

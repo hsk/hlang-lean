@@ -9,13 +9,14 @@ namespace Hlang.Zlib
 
 /-! ## 共通 -/
 
-def adler32 (b : ByteArray) : UInt32 := Id.run do
-  let mut s1 : UInt32 := 1
-  let mut s2 : UInt32 := 0
-  for x in b do
-    s1 := (s1 + x.toUInt32) % 65521
-    s2 := (s2 + s1) % 65521
-  return (s2 <<< 16) ||| s1
+/-- 位置 `i` から `n` バイトを Adler-32 の 2 つの和に足し込み、値にする -/
+def adlerFrom (b : ByteArray) : (i n : Nat) → (s1 s2 : UInt32) → UInt32
+  | _, 0, s1, s2 => (s2 <<< 16) ||| s1
+  | i, n + 1, s1, s2 =>
+    let s1 := (s1 + b[i]!.toUInt32) % 65521
+    adlerFrom b (i + 1) n s1 ((s2 + s1) % 65521)
+
+def adler32 (b : ByteArray) : UInt32 := adlerFrom b 0 b.size 1 0
 
 def be32 (b : ByteArray) (i : Nat) : Nat :=
   b[i]!.toNat <<< 24 ||| b[i+1]!.toNat <<< 16 ||| b[i+2]!.toNat <<< 8 ||| b[i+3]!.toNat
@@ -399,6 +400,23 @@ def codeOk (lengths : Array Nat) : Bool :=
       (decide (codes[s]! < 2 ^ lengths[s]!) &&
         pureWalk h 15 1 0 0 0 (natBits codes[s]! lengths[s]!) == some (s, []))
 
+/-! ### 仕様（RFC 1951）どおりの符号かの検査
+
+`Hlang.DeflateSpec` の定義と同じ形の計算で、`canonical` の結果を確かめる。証明はこの検査を使う -/
+
+def rfcFirst (lengths : List Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => (rfcFirst lengths n + if n = 0 then 0 else lengths.count n) * 2
+
+def rfcOk (lengths : Array Nat) : Bool :=
+  let l := lengths.toList
+  let codes := canonical lengths
+  l.all (· ≤ 15) &&
+  (List.range' 1 15).all (fun n => rfcFirst l n + l.count n ≤ 2 ^ n) &&
+  (List.range lengths.size).all fun s =>
+    let n := lengths[s]!
+    n == 0 || decide (natBits codes[s]! n = (natBits (rfcFirst l n + (l.take s).count n) n).reverse)
+
 /-- 記号 `s` に符号があるか -/
 def symOk (lengths : Array Nat) (s : Nat) : Bool := s < lengths.size && 0 < lengths[s]!
 
@@ -499,6 +517,13 @@ def planOk (p : Plan) (tokens : Array Token) : Bool :=
   symOk p.litLen 256 && tokens.all (tokenCoded p.litLen p.distLen) &&
   runsOk p.codeLen (p.litLen ++ p.distLen) p.runs #[]
 
+/-- 表が仕様どおりに書けるか -/
+def rfcPlan (p : Plan) : Bool :=
+  rfcOk p.codeLen && rfcOk p.litLen && rfcOk p.distLen && p.codeLen.size == 19 &&
+  decide ((List.range 19).map (fun s =>
+      ((List.range' 0 p.ncode).map fun i => p.codeLen[codeOrder[i]!]!)[codeOrder.toList.idxOf s]?.getD 0)
+    = p.codeLen.toList)
+
 /-- 符号長の記号 1 つと、その追加ビットを書く -/
 def writeRun (code codeLen : Array Nat) (w : Writer) (r : Nat × Nat × Nat) : Writer :=
   w.put code[r.1]! codeLen[r.1]! |>.put r.2.1 r.2.2
@@ -548,7 +573,7 @@ def writeBlock (w : Writer) (data : ByteArray) (tokens : Array Token)
   let stored := (bytes + 5 * (bytes / 65535 + 1)) * 8
   if stored < min dynamic fixed then
     writeStored data last from_ to_ w
-  else if dynamic < fixed && planOk plan tokens then
+  else if dynamic < fixed && (planOk plan tokens && rfcPlan plan) then
     writeBody (writeTables (w.put last 1 |>.put 2 2) plan) plan.litLen plan.distLen tokens
   else if stored < fixed then
     -- 表が検査に通らなかったとき。固定より無圧縮が短ければ、そちらにする

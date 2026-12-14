@@ -1345,7 +1345,9 @@ theorem writeBlock_emits (limit : Nat) (last : Bool) (data : ByteArray) (ts : Ar
     · rename_i hcond
       rw [Bool.and_eq_true, decide_eq_true_eq] at hcond
       rw [← hexp]
-      exact (emits_dynamic limit last _ ts _ hcond.2 hv hsize w hw hn).mono (by omega)
+      have hp := hcond.2
+      rw [Bool.and_eq_true] at hp
+      exact (emits_dynamic limit last _ ts _ hp.1 hv hsize w hw hn).mono (by omega)
     · split
       · exact stored
       · rw [← hexp]

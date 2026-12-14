@@ -10,3 +10,9 @@ import Hlang.DisProofs
 import Hlang.Lzw
 import Hlang.LzwProofs
 import Hlang.GifProofs
+import Hlang.PngSpec
+import Hlang.PngSpecProofs
+import Hlang.DeflateSpec
+import Hlang.DeflateSpecProofs
+import Hlang.PngStep
+import Hlang.PngStepProofs
