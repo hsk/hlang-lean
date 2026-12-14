@@ -21,3 +21,7 @@ root = "test.CodecTool"
 [[lean_exe]]
 name = "giftool"
 root = "tools.GifTool"
+
+[[lean_exe]]
+name = "z80dis"
+root = "tools.DisTool"

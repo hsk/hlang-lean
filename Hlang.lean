@@ -1,5 +1,6 @@
 import Hlang.Asm
 import Hlang.AsmText
+import Hlang.Dis
 import Hlang.Png
 import Hlang.Zlib
 import Hlang.Gif

@@ -26,6 +26,16 @@ lake exe giftool join 出力.gif --delay 10 --loop 0 出力フォルダ/frame_*.
 表示時間の単位は 1/100 秒で、`--delay 10,20,30` のようにフレームごとにも指定できます。
 `--loop 0` は無限に繰り返します。1 フレームの色が 256 色（透過ありなら 255 色）を超えると減色します。
 
+Z80 の逆アセンブラ（`Hlang/Dis.lean`）は、OCaml 版 hlang の `src/dis.ml` の移植です。
+
+```sh
+lake exe z80dis --org 0x4000 ファイル                                  # 番地・バイト列・命令の一覧
+lake exe z80dis --zma --org 0x4000 --data 0x4100-0x4200 ファイル       # zma で組み立て直せる形
+```
+
+`--data` の範囲（終わりは含まない）は、命令として読まずに `db` にします。
+`lake test` は、すべての命令コードを逆アセンブルして組み立て直し、元のバイト列に戻ることを確かめます。
+
 見つかった問題と修正、残っていることは [docs/zlib-image-notes.md](docs/zlib-image-notes.md) にあります。
 
 | 版 | 場所 |
