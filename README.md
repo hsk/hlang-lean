@@ -42,6 +42,11 @@ lake exe z80dis --zma --org 0x4000 --data 0x4100-0x4200 ファイル       # zma
 SWI-Prolog で書いた zlib・PNG（`others/prolog/`）と、PNG・zlib の仕様を Prolog の節と Lean の `inductive` で
 書いて実装が満たすことを証明した記録は [docs/png-spec.md](docs/png-spec.md) にあります。
 
+固定ハフマンで出力が最短になる LZ77 の区切り方は、`Hlang/Optimal.lean` で証明しました。
+動的ハフマンでの最短の圧縮は、私の知る限り未解決です。
+[Ferragina らの論文（2008）](https://arxiv.org/abs/0802.0835)は、ハフマン符号などへの拡張を主な未解決問題に挙げています。
+解決した研究をご存じの方は、教えてください。
+
 | 版 | 場所 |
 |---|---|
 | Lean | `Hlang/Asm.lean` |
