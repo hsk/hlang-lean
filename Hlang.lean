@@ -16,3 +16,4 @@ import Hlang.DeflateSpec
 import Hlang.DeflateSpecProofs
 import Hlang.PngStep
 import Hlang.PngStepProofs
+import Hlang.Optimal
