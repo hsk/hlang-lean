@@ -155,6 +155,9 @@ theorem dist_read : ∀ k < 30, ∀ v < 2 ^ (distEntry k).2,
     1 ≤ (distEntry k).1 + v ∧ (distEntry k).1 + v ≤ 32768 ∧
       distCost ((distEntry k).1 + v) ≤ 5 + (distEntry k).2 := by native_decide
 
+theorem dist_index : ∀ k < 30, ∀ v < 2 ^ (distEntry k).2,
+    distIdx ((distEntry k).1 + v) = k := by native_decide
+
 theorem len_write : ∀ len < 259, 3 ≤ len →
     lenIdx len < 29 ∧ (lenEntry (lenIdx len)).1 ≤ len ∧
       len - (lenEntry (lenIdx len)).1 < 2 ^ (lenEntry (lenIdx len)).2 := by native_decide
