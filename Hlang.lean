@@ -25,3 +25,4 @@ import Hlang.BmpCost
 import Hlang.Jpeg
 import Hlang.JpegSpec
 import Hlang.JpegProofs
+import Hlang.JpegProgressiveProofs

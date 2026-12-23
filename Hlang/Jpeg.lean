@@ -5,8 +5,8 @@ JPEG（ベースライン、ハフマン符号）の読み書き（外部ライ�
 
 * `encode`: RGBA を Y, Cb, Cr にして書く。色差は間引かない（4:4:4）か、縦横を半分にする（4:2:0）。
   JPEG に透明度はないので、A は捨てる。符号表は規格の付属書 K の例を使う。
-* `decode`: 1 成分（グレー）か 3 成分で、全成分が 1 つの走査に入っているものを読む。間引き方と
-  リスタートは自由。プログレッシブ、算術符号、12 ビット、CMYK は扱わない。
+* `decode`: 1 成分（グレー）か 3 成分のものを読む。ベースラインとプログレッシブのどちらでもよく、
+  間引き方、リスタート、走査の分け方は自由。算術符号、12 ビット、CMYK は扱わない。
 
 どちらも、量子化した係数 `Coeffs` を間にはさむ。`encode` は `analyze` と `write`、`decode` は `parse` と
 `render`。失われるのは `analyze` と `render` だけで、`parse (write c)` は `c` に戻る（`Hlang.JpegProofs`）。
@@ -250,6 +250,168 @@ def readScan (layout : List (Slot Huff)) (interval : Nat) :
     | .error e => .error e
     | .ok out => readScan layout interval segs (mcus + 1 - n) out
 
+/-! ## 何回にも分けた走査
+
+プログレッシブでは、1 つのブロックの係数が何回もの走査に分かれる。走査ごとに、係数の範囲
+`ss`〜`se` と、下に何ビット残すか `al` が決まっている。同じ範囲の 2 回目からは 1 ビットずつ足す。 -/
+
+inductive Kind where
+  /-- ベースライン。64 個の係数を全部読む -/
+  | whole
+  | dcFirst (al : Nat)
+  | dcRefine (al : Nat)
+  | acFirst (ss se al : Nat)
+  | acRefine (ss se al : Nat)
+
+/-- 残りが全部 0 のブロックが続く数。`2 ^ run` に、続く `run` ビットを足したもの -/
+def readRun (b : ByteArray) (run p : Nat) : Except String (Nat × Nat) :=
+  match readBits b run p 0 with
+  | .ok (n, p) => .ok (2 ^ run + n, p)
+  | .error e => .error e
+
+/-- 1 回目の AC。残り `rest` 個を読む。(係数, この後に続く 0 だけのブロックの数, 位置) -/
+def readFirstAc (h : Huff) (b : ByteArray) (al : Nat) :
+    (fuel rest p : Nat) → Array Int → Except String (Array Int × Nat × Nat)
+  | _, 0, p, out => .ok (out, 0, p)
+  | 0, _ + 1, _, _ => .error "係数が多すぎる"
+  | fuel + 1, rest + 1, p, out =>
+    match h.read b p with
+    | .error e => .error e
+    | .ok (sym, p) =>
+      let run := sym / 16
+      let s := sym % 16
+      if s = 0 then
+        if run < 15 then
+          match readRun b run p with
+          | .error e => .error e
+          | .ok (n, p) => .ok (pushZeros out (rest + 1), n - 1, p)
+        else if run = 15 ∧ 15 ≤ rest then readFirstAc h b al fuel (rest - 15) p (pushZeros out 16)
+        else .error "係数の記号が不正"
+      else if run ≤ rest then
+        match readValue b s p with
+        | .error e => .error e
+        | .ok (v, p) => readFirstAc h b al fuel (rest - run) p ((pushZeros out run).push (v * 2 ^ al))
+      else .error "係数が多すぎる"
+
+/-- 0 でない係数に 1 ビット足す。絶対値が増える向き -/
+def correct (al : Nat) (c : Int) (x : Bool) : Int :=
+  if x then (if c < 0 then c - 2 ^ al else c + 2 ^ al) else c
+
+/-- `old` の `k` 番目から `n` 個の中で、0 を `zeros` 個飛ばし、その次の 0 の場所を探す。
+途中の 0 でない係数には 1 ビットずつ足す。(その場所より後の数, その次の番号, 位置, 係数) -/
+def skipZeros (b : ByteArray) (al : Nat) (old : Array Int) :
+    (n zeros k p : Nat) → Array Int → Except String (Nat × Nat × Nat × Array Int)
+  | 0, _, _, _, _ => .error "係数が多すぎる"
+  | n + 1, zeros, k, p, out =>
+    if old[k]! = 0 then
+      match zeros with
+      | 0 => .ok (n, k + 1, p, out)
+      | zeros + 1 => skipZeros b al old n zeros (k + 1) p (out.push 0)
+    else if p < 8 * b.size then
+      skipZeros b al old n zeros (k + 1) (p + 1) (out.push (correct al old[k]! (bit b p)))
+    else .error "画像データが途中で終わっている"
+
+/-- 新しい係数がもうないとき、残りの 0 でない係数に 1 ビットずつ足す -/
+def correctRest (b : ByteArray) (al : Nat) (old : Array Int) :
+    (n k p : Nat) → Array Int → Except String (Array Int × Nat)
+  | 0, _, p, out => .ok (out, p)
+  | n + 1, k, p, out =>
+    if old[k]! = 0 then correctRest b al old n (k + 1) p (out.push 0)
+    else if p < 8 * b.size then
+      correctRest b al old n (k + 1) (p + 1) (out.push (correct al old[k]! (bit b p)))
+    else .error "画像データが途中で終わっている"
+
+/-- 2 回目からの AC。結果は `readFirstAc` と同じ形 -/
+def readRefineAc (h : Huff) (b : ByteArray) (al : Nat) (old : Array Int) :
+    (fuel rest k p : Nat) → Array Int → Except String (Array Int × Nat × Nat)
+  | _, 0, _, p, out => .ok (out, 0, p)
+  | 0, _ + 1, _, _, _ => .error "係数が多すぎる"
+  | fuel + 1, rest + 1, k, p, out =>
+    match h.read b p with
+    | .error e => .error e
+    | .ok (sym, p) =>
+      let run := sym / 16
+      let s := sym % 16
+      if s = 0 ∧ run < 15 then
+        match readRun b run p with
+        | .error e => .error e
+        | .ok (n, p) =>
+          match correctRest b al old (rest + 1) k p out with
+          | .error e => .error e
+          | .ok (out, p) => .ok (out, n - 1, p)
+      else if s ≤ 1 then
+        match readValue b s p with
+        | .error e => .error e
+        | .ok (v, p) =>
+          match skipZeros b al old (rest + 1) run k p out with
+          | .error e => .error e
+          | .ok (rest, k, p, out) => readRefineAc h b al old fuel rest k p (out.push (v * 2 ^ al))
+      else .error "係数の記号が不正"
+
+/-- 1 回の走査の中で、ブロックからブロックへ渡す値 -/
+structure Cursor where
+  /-- 同じ成分の直前の DC -/
+  pred : Int
+  /-- 残りが全部 0 のブロックが、あといくつ続くか -/
+  eob : Nat
+  /-- ビットの位置 -/
+  pos : Nat
+
+/-- 1 つのブロックに、1 回の走査の分を重ねる -/
+def stepBlock (kind : Kind) (s : Slot Huff) (b : ByteArray) (block : Array Int) (c : Cursor) :
+    Except String (Array Int × Cursor) :=
+  match kind with
+  | .whole =>
+    match readBlock s b c.pred c.pos with
+    | .error e => .error e
+    | .ok (block, p) => .ok (block, ⟨block[0]!, c.eob, p⟩)
+  | .dcFirst al =>
+    match s.dc.read b c.pos with
+    | .error e => .error e
+    | .ok (size, p) =>
+      if size < 16 then
+        match readValue b size p with
+        | .error e => .error e
+        | .ok (d, p) => .ok (block.set! 0 ((c.pred + d) * 2 ^ al), ⟨c.pred + d, c.eob, p⟩)
+      else .error "DC の記号が不正"
+  | .dcRefine al =>
+    if c.pos < 8 * b.size then
+      .ok (if bit b c.pos then block.set! 0 (block[0]! + 2 ^ al) else block, ⟨c.pred, c.eob, c.pos + 1⟩)
+    else .error "画像データが途中で終わっている"
+  | .acFirst ss se al =>
+    if 0 < c.eob then .ok (block, ⟨c.pred, c.eob - 1, c.pos⟩)
+    else match readFirstAc s.ac b al 64 (se + 1 - ss) c.pos (block.extract 0 ss) with
+      | .error e => .error e
+      | .ok (out, eob, p) => .ok (out ++ block.extract (se + 1) block.size, ⟨c.pred, eob, p⟩)
+  | .acRefine ss se al =>
+    if 0 < c.eob then
+      match correctRest b al block (se + 1 - ss) ss c.pos (block.extract 0 ss) with
+      | .error e => .error e
+      | .ok (out, p) => .ok (out ++ block.extract (se + 1) block.size, ⟨c.pred, c.eob - 1, p⟩)
+    else match readRefineAc s.ac b al block 64 (se + 1 - ss) ss c.pos (block.extract 0 ss) with
+      | .error e => .error e
+      | .ok (out, eob, p) => .ok (out ++ block.extract (se + 1) block.size, ⟨c.pred, eob, p⟩)
+
+/-- 走査 1 区間。`order` は (ブロックの番号, 種類) の並び -/
+def stepBlocks (kind : Kind) (b : ByteArray) : (order : List (Nat × Slot Huff)) →
+    (preds : Array Int) → (eob pos : Nat) → Array (Array Int) → Except String (Array (Array Int))
+  | [], _, _, _, blocks => .ok blocks
+  | (i, s) :: order, preds, eob, pos, blocks =>
+    match stepBlock kind s b blocks[i]! ⟨preds[s.comp]!, eob, pos⟩ with
+    | .error e => .error e
+    | .ok (block, c) => stepBlocks kind b order (preds.set! s.comp c.pred) c.eob c.pos (blocks.set! i block)
+
+/-- リスタートで分かれた走査。`size` は 1 区間のブロックの数（0 は分かれていない） -/
+def stepSegments (kind : Kind) (size : Nat) : List ByteArray → (order : List (Nat × Slot Huff)) →
+    Array (Array Int) → Except String (Array (Array Int))
+  | _, [], blocks => .ok blocks
+  | [], _ :: _, _ => .error "画像データが足りない"
+  | seg :: segs, order, blocks =>
+    let n := if size = 0 then order.length else size
+    match stepBlocks kind seg (order.take n) #[0, 0, 0] 0 0 blocks with
+    | .error e => .error e
+    | .ok blocks => stepSegments kind size segs (order.drop n) blocks
+
 /-! ## 係数とファイル -/
 
 structure Component where
@@ -399,6 +561,7 @@ structure State where
   jfif : Bool := false
   /-- Adobe の区間にある色の変換の番号 -/
   adobe : Option UInt8 := none
+  progressive : Bool := false
 
 /-- 画像データ以外の区間 1 つ -/
 def readSegment (marker : UInt8) (body : List UInt8) (st : State) : Except String State :=
@@ -410,12 +573,11 @@ def readSegment (marker : UInt8) (body : List UInt8) (st : State) : Except Strin
     match readHuffs body.length body with
     | .ok h => .ok { st with huffs := h ++ st.huffs }
     | .error e => .error e
-  else if marker = 0xc0 ∨ marker = 0xc1 then
+  else if marker = 0xc0 ∨ marker = 0xc1 ∨ marker = 0xc2 then
     if st.frame.isSome then .error "フレームが 2 つある"
     else match readFrame body with
-      | .ok f => .ok { st with frame := some f }
+      | .ok f => .ok { st with frame := some f, progressive := marker == 0xc2 }
       | .error e => .error e
-  else if marker = 0xc2 then .error "プログレッシブは未対応"
   else if 0xc0 ≤ marker ∧ marker ≤ 0xcf then .error "未対応の圧縮方式"
   else if marker = 0xdd then
     match body with
@@ -447,7 +609,7 @@ def resolve (st : State) : List FrameComp → List (Nat × Nat) →
         | .ok more => .ok ((⟨h, v, quant⟩, dc, ac) :: more)
         | .error e => .error e
       | _, _, _ => .error "表がない"
-  | _, _ => .error "成分ごとに分かれた走査は未対応"
+  | _, _ => .error "走査の成分の数がフレームと違う"
 
 /-- 成分が 1 つなら、間引きの比には意味がない -/
 def single {T : Type} : List (Component × T) → List (Component × T)
@@ -461,11 +623,163 @@ def isRgb (st : State) (ids : List Nat) : Bool :=
     | some t => t == 0
     | none => ids == [0x52, 0x47, 0x42]
 
+/-! ### 走査が何回もあるファイル -/
+
+/-- 走査の回数の上限。小さいファイルで、大きな画像の全ブロックを何度もたどらせないため -/
+def maxScans : Nat := 500
+
+/-- 走査の種類。`n` は成分の数 -/
+def scanKind (progressive : Bool) (n ss se ah al : Nat) : Except String Kind :=
+  if progressive = false then
+    if ss = 0 ∧ se = 63 ∧ ah = 0 ∧ al = 0 then .ok .whole else .error "走査の指定が不正"
+  else if 13 < al ∨ (ah ≠ 0 ∧ ah ≠ al + 1) then .error "走査の指定が不正"
+  else if ss = 0 then
+    if se ≠ 0 then .error "走査の指定が不正"
+    else .ok (if ah = 0 then .dcFirst al else .dcRefine al)
+  else if n ≠ 1 ∨ se < ss ∨ 63 < se then .error "走査の指定が不正"
+  else .ok (if ah = 0 then .acFirst ss se al else .acRefine ss se al)
+
+/-- 走査の区間を、(成分の番号, 符号表の番号) の列と、残りの 3 バイトに分ける -/
+def splitScan : (n : Nat) → List UInt8 → Except String (List (Nat × Nat) × UInt8 × UInt8 × UInt8)
+  | 0, [ss, se, a] => .ok ([], ss, se, a)
+  | n + 1, id :: t :: rest =>
+    match splitScan n rest with
+    | .ok (more, r) => .ok ((id.toNat, t.toNat) :: more, r)
+    | .error e => .error e
+  | _, _ => .error "走査の指定が不正"
+
+/-- 走査に出てくる成分 -/
+structure ScanComp where
+  h : Nat
+  v : Nat
+  /-- MCU の中で、この成分が始まる番号 -/
+  offset : Nat
+  slot : Slot Huff
+
+/-- 画像全体での、ブロックの並べ方 -/
+structure Grid where
+  width : Nat
+  height : Nat
+  hmax : Nat
+  vmax : Nat
+  /-- 1 つの MCU のブロックの数 -/
+  per : Nat
+
+def Grid.across (g : Grid) : Nat := ceilDiv g.width (8 * g.hmax)
+def Grid.down (g : Grid) : Nat := ceilDiv g.height (8 * g.vmax)
+
+/-- 走査がブロックをたどる順。成分が 1 つなら、画像の中にあるブロックだけを、行ごとに左から -/
+def scanOrder (g : Grid) : List ScanComp → List (Nat × Slot Huff)
+  | [c] =>
+    let bw := ceilDiv (ceilDiv (g.width * c.h) g.hmax) 8
+    let bh := ceilDiv (ceilDiv (g.height * c.v) g.vmax) 8
+    (List.range (bw * bh)).map fun i =>
+      let x := i % bw
+      let y := i / bw
+      ((y / c.v * g.across + x / c.h) * g.per + c.offset + y % c.v * c.h + x % c.h, c.slot)
+  | comps => (List.range (g.across * g.down)).flatMap fun m =>
+      comps.flatMap fun c => (List.range (c.h * c.v)).map fun j => (m * g.per + c.offset + j, c.slot)
+
+/-- `pos` から後ろで、画像データを終わらせるマーカーの位置。なければファイルの大きさ -/
+def scanEnd (file : ByteArray) : (fuel pos : Nat) → Nat
+  | 0, _ => file.size
+  | fuel + 1, pos =>
+    if file.size ≤ pos + 1 then file.size
+    else if file[pos]! ≠ 0xff then scanEnd file fuel (pos + 1)
+    else
+      let m := file[pos + 1]!
+      if m = 0xff then scanEnd file fuel (pos + 1)
+      else if m = 0 ∨ (0xd0 ≤ m ∧ m ≤ 0xd7) then scanEnd file fuel (pos + 2)
+      else pos
+
+/-- 走査を重ねる途中 -/
+structure Partial where
+  blocks : Array (Array Int)
+  /-- 成分ごとの量子化表。その成分の最初の走査のときのもの -/
+  quants : Array (Option (Array Nat))
+  scans : Nat := 0
+
+/-- 成分ごとの (番号, 横の比, 縦の比, 量子化表の番号, MCU の中で始まる番号) -/
+def withOffsets : (offset : Nat) → List FrameComp → List (FrameComp × Nat)
+  | _, [] => []
+  | offset, c :: rest => (c, offset) :: withOffsets (offset + c.2.1 * c.2.2.1) rest
+
+/-- 走査 1 回を重ねる -/
+def stepScan (file : ByteArray) (st : State) (g : Grid) (comps : List FrameComp) (body : List UInt8)
+    (pos : Nat) (done : Partial) : Except String Partial := do
+  let n :: rest := body | throw "走査の指定が不正"
+  if n = 0 ∨ comps.length < n.toNat then throw "走査の指定が不正"
+  if maxScans ≤ done.scans then throw "走査が多すぎる"
+  let (picks, ss, se, a) ← splitScan n.toNat rest
+  let kind ← scanKind st.progressive n.toNat ss.toNat se.toNat (a.toNat / 16) (a.toNat % 16)
+  let mut quants := done.quants
+  let mut found : List ScanComp := []
+  for (id, t) in picks do
+    let some i := (withOffsets 0 comps).findIdx? (·.1.1 == id) | throw "走査の成分がフレームにない"
+    let some ((_, h, v, q), offset) := (withOffsets 0 comps)[i]? | throw "走査の成分がフレームにない"
+    if quants[i]!.isNone then
+      let some quant := st.quants.lookup q | throw "表がない"
+      quants := quants.set! i (some quant)
+    -- 使わない表はなくてもよい。使えば「符号表にない符号」になる
+    let table (k : Nat) : Huff := (st.huffs.lookup k).getD ⟨[], #[]⟩
+    found := found ++ [⟨h, v, offset, ⟨i, table (t / 16), table (16 + t % 16)⟩⟩]
+  let perMcu := if found.length = 1 then 1 else (found.map fun c => c.h * c.v).sum
+  let segs := unstuff file (file.size - pos) pos .empty #[]
+  let blocks ← stepSegments kind (st.interval * perMcu) segs.toList (scanOrder g found) done.blocks
+  return { blocks, quants, scans := done.scans + 1 }
+
+/-- `pos` から、走査とその間の区間を、終わりの印まで順に読む -/
+def readScans (file : ByteArray) (g : Grid) (comps : List FrameComp) :
+    (fuel pos : Nat) → State → Partial → Except String Partial
+  | 0, _, _, _ => .error "区間が多すぎる"
+  | fuel + 1, pos, st, done =>
+    if file.size < pos + 2 then .error "ファイルが途中で終わっている"
+    else if file[pos]! ≠ 0xff then .error "マーカーがない"
+    else
+      let marker := file[pos + 1]!
+      if marker = 0xff then readScans file g comps fuel (pos + 1) st done
+      else if marker = 0xd9 then .ok done
+      else if file.size < pos + 4 then .error "ファイルが途中で終わっている"
+      else
+        let len := nat16 file[pos + 2]! file[pos + 3]!
+        let next := pos + 2 + len
+        if len < 2 ∨ file.size < next then .error "区間の長さが不正"
+        else
+          let body := (file.extract (pos + 4) next).data.toList
+          if marker = 0xda then
+            match stepScan file st g comps body next done with
+            | .ok done => readScans file g comps fuel (scanEnd file (file.size - next) next) st done
+            | .error e => .error e
+          else match readSegment marker body st with
+            | .ok st => readScans file g comps fuel next st done
+            | .error e => .error e
+
+/-- 走査が何回もあるファイル。`pos` は最初の走査の区間の位置 -/
+def readMulti (file : ByteArray) (st : State) (f : Frame) (pos : Nat) : Except String Coeffs := do
+  -- 成分が 1 つなら、間引きの比には意味がない
+  let comps := match f.comps with
+    | [(id, _, _, q)] => [(id, 1, 1, q)]
+    | comps => comps
+  let hmax := comps.foldl (fun m c => max m c.2.1) 1
+  let vmax := comps.foldl (fun m c => max m c.2.2.1) 1
+  let per := (comps.map fun c => c.2.1 * c.2.2.1).sum
+  let g : Grid := ⟨f.width, f.height, hmax, vmax, per⟩
+  let empty := Array.replicate (g.across * g.down * per) (Array.replicate 64 (0 : Int))
+  let done ← readScans file g comps file.size pos st ⟨empty, Array.replicate comps.length none, 0⟩
+  let comps' ← (comps.zip done.quants.toList).mapM fun ((_, h, v, _), q) =>
+    match q with
+    | some quant => pure (Component.mk h v quant)
+    | none => throw "画像データのない成分がある"
+  return { width := f.width, height := f.height, comps := comps',
+           rgb := comps.length == 3 && isRgb st (comps.map (·.1)), blocks := done.blocks }
+
 /-- 走査の区間 `body` と、`pos` から始まる画像データ -/
 def readImage (file : ByteArray) (st : State) (body : List UInt8) (pos : Nat) : Except String Coeffs :=
   match st.frame, body with
   | some f, n :: rest =>
-    match readScanComps n.toNat rest with
+    if st.progressive = true ∨ n.toNat < f.comps.length then
+      readMulti file st f (pos - (body.length + 4))
+    else match readScanComps n.toNat rest with
     | .error e => .error e
     | .ok scan =>
       match resolve st f.comps scan with

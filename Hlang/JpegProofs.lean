@@ -657,7 +657,8 @@ set_option maxRecDepth 20000 in
 theorem read_chromaAc : readHuffs (huffBody 0x11 chromaAc).length (huffBody 0x11 chromaAc) = .ok [(0x11, chromaAc)] := by rfl
 
 theorem readSegment_frame (w h s : Nat) (hw : 0 < w ∧ w < 65536) (hh : 0 < h ∧ h < 65536)
-    (size : w * h ≤ Png.maxPixels) (hs : s = 1 ∨ s = 2) (st : State) (hf : st.frame = none) :
+    (size : w * h ≤ Png.maxPixels) (hs : s = 1 ∨ s = 2) (st : State) (hf : st.frame = none)
+    (hp : st.progressive = false) :
     readSegment 0xc0 (frameBody w h s) st =
       .ok { st with frame := some ⟨w, h, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩ } := by
   have r : readFrame (frameBody w h s) = .ok ⟨w, h, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩ := by
@@ -668,7 +669,7 @@ theorem readSegment_frame (w h s : Nat) (hw : 0 < w ∧ w < 65536) (hh : 0 < h �
       nat16_be16 _ hh.2, c]
     rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by simp),
       ite_eq_right (by omega)]
-  simp [readSegment, r, hf]
+  simp [readSegment, r, hf, hp]
 
 /-! ## ファイル全体 -/
 
@@ -788,21 +789,21 @@ theorem parse_write (c : Coeffs) (s : Nat) (luma chroma : Array Nat) (v : c.Writ
   generalize hfuel : file.size = fuel
   obtain rfl : fuel = k + 9 := by omega
   obtain ⟨p1, h3, e1⟩ := readSegments_step file (k + 8) 2 {}
-    ⟨[], [], none, 0, true, none⟩ _ _ _ h2 (by decide) (by decide) (by simp [readSegment])
-  obtain ⟨p2, h4, e2⟩ := readSegments_step file (k + 7) p1 ⟨[], [], none, 0, true, none⟩
-    ⟨[(0, luma)], [], none, 0, true, none⟩ _ _ _ h3 (by decide) (qlen _ _ hl) (readSegment_quant 0 (by decide) luma hl _)
-  obtain ⟨p3, h5, e3⟩ := readSegments_step file (k + 6) p2 ⟨[(0, luma)], [], none, 0, true, none⟩
-    ⟨[(1, chroma), (0, luma)], [], none, 0, true, none⟩ _ _ _ h4 (by decide) (qlen _ _ hc) (readSegment_quant 1 (by decide) chroma hc _)
-  obtain ⟨p4, h6, e4⟩ := readSegments_step file (k + 5) p3 ⟨[(1, chroma), (0, luma)], [], none, 0, true, none⟩
-    ⟨[(1, chroma), (0, luma)], [], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none⟩ _ _ _ h5 (by decide) (by simp [frameBody, be16]) (readSegment_frame width height s hw hh px hs _ (by rfl))
-  obtain ⟨p5, h7, e5⟩ := readSegments_step file (k + 4) p4 ⟨[(1, chroma), (0, luma)], [], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none⟩
-    ⟨[(1, chroma), (0, luma)], [(0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none⟩ _ _ _ h6 (by decide) (by decide +kernel) (readSegment_huff _ _ _ read_lumaDc)
-  obtain ⟨p6, h8, e6⟩ := readSegments_step file (k + 3) p5 ⟨[(1, chroma), (0, luma)], [(0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none⟩
-    ⟨[(1, chroma), (0, luma)], [(0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none⟩ _ _ _ h7 (by decide) (by decide +kernel) (readSegment_huff _ _ _ read_lumaAc)
-  obtain ⟨p7, h9, e7⟩ := readSegments_step file (k + 2) p6 ⟨[(1, chroma), (0, luma)], [(0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none⟩
-    ⟨[(1, chroma), (0, luma)], [(0x01, chromaDc), (0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none⟩ _ _ _ h8 (by decide) (by decide +kernel) (readSegment_huff _ _ _ read_chromaDc)
-  obtain ⟨p8, h10, e8⟩ := readSegments_step file (k + 1) p7 ⟨[(1, chroma), (0, luma)], [(0x01, chromaDc), (0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none⟩
-    ⟨[(1, chroma), (0, luma)], [(0x11, chromaAc), (0x01, chromaDc), (0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none⟩ _ _ _ h9 (by decide) (by decide +kernel) (readSegment_huff _ _ _ read_chromaAc)
+    ⟨[], [], none, 0, true, none, false⟩ _ _ _ h2 (by decide) (by decide) (by simp [readSegment])
+  obtain ⟨p2, h4, e2⟩ := readSegments_step file (k + 7) p1 ⟨[], [], none, 0, true, none, false⟩
+    ⟨[(0, luma)], [], none, 0, true, none, false⟩ _ _ _ h3 (by decide) (qlen _ _ hl) (readSegment_quant 0 (by decide) luma hl _)
+  obtain ⟨p3, h5, e3⟩ := readSegments_step file (k + 6) p2 ⟨[(0, luma)], [], none, 0, true, none, false⟩
+    ⟨[(1, chroma), (0, luma)], [], none, 0, true, none, false⟩ _ _ _ h4 (by decide) (qlen _ _ hc) (readSegment_quant 1 (by decide) chroma hc _)
+  obtain ⟨p4, h6, e4⟩ := readSegments_step file (k + 5) p3 ⟨[(1, chroma), (0, luma)], [], none, 0, true, none, false⟩
+    ⟨[(1, chroma), (0, luma)], [], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none, false⟩ _ _ _ h5 (by decide) (by simp [frameBody, be16]) (readSegment_frame width height s hw hh px hs _ (by rfl) (by rfl))
+  obtain ⟨p5, h7, e5⟩ := readSegments_step file (k + 4) p4 ⟨[(1, chroma), (0, luma)], [], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none, false⟩
+    ⟨[(1, chroma), (0, luma)], [(0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none, false⟩ _ _ _ h6 (by decide) (by decide +kernel) (readSegment_huff _ _ _ read_lumaDc)
+  obtain ⟨p6, h8, e6⟩ := readSegments_step file (k + 3) p5 ⟨[(1, chroma), (0, luma)], [(0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none, false⟩
+    ⟨[(1, chroma), (0, luma)], [(0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none, false⟩ _ _ _ h7 (by decide) (by decide +kernel) (readSegment_huff _ _ _ read_lumaAc)
+  obtain ⟨p7, h9, e7⟩ := readSegments_step file (k + 2) p6 ⟨[(1, chroma), (0, luma)], [(0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none, false⟩
+    ⟨[(1, chroma), (0, luma)], [(0x01, chromaDc), (0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none, false⟩ _ _ _ h8 (by decide) (by decide +kernel) (readSegment_huff _ _ _ read_chromaDc)
+  obtain ⟨p8, h10, e8⟩ := readSegments_step file (k + 1) p7 ⟨[(1, chroma), (0, luma)], [(0x01, chromaDc), (0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none, false⟩
+    ⟨[(1, chroma), (0, luma)], [(0x11, chromaAc), (0x01, chromaDc), (0x10, lumaAc), (0x00, lumaDc)], some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩, 0, true, none, false⟩ _ _ _ h9 (by decide) (by decide +kernel) (readSegment_huff _ _ _ read_chromaAc)
   rw [e1, e2, e3, e4, e5, e6, e7, e8,
     readSegments_at file k p8 _ _ _ _ h10 (by decide) (by decide), ite_eq_left rfl]
   have h11 : file.data.toList.drop (p8 + (10 + 4)) = stuffed data.data.toList ++ [0xff, 0xd9] := by
@@ -814,11 +815,12 @@ theorem parse_write (c : Coeffs) (s : Nat) (luma chroma : Array Nat) (v : c.Writ
     have e : file.data.toList.length = file.size := by simp
     omega)
   have rs : readScanComps 3 [1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0] = .ok [(1, 0), (2, 0x11), (3, 0x11)] := rfl
-  generalize hst : (State.mk [(1, chroma), (0, luma)] _ _ _ _ _) = st
+  generalize hst : (State.mk [(1, chroma), (0, luma)] _ _ _ _ _ _) = st
   have res : resolve st [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)] [(1, 0), (2, 0x11), (3, 0x11)] =
       .ok [(⟨s, s, luma⟩, lumaDc, lumaAc), (⟨1, 1, chroma⟩, chromaDc, chromaAc),
         (⟨1, 1, chroma⟩, chromaDc, chromaAc)] := by subst hst; rfl
   have fr : st.frame = some ⟨width, height, [(1, s, s, 0), (2, 1, 1, 1), (3, 1, 1, 1)]⟩ := by subst hst; rfl
+  have np : st.progressive = false := by subst hst; rfl
   have iv : st.interval = 0 := by subst hst; rfl
   have rgb : isRgb st [1, 2, 3] = false := by subst hst; rfl
   have scan' : readScan (layout [(⟨s, s, luma⟩, lumaDc, lumaAc), (⟨1, 1, chroma⟩, chromaDc, chromaAc),
@@ -826,7 +828,9 @@ theorem parse_write (c : Coeffs) (s : Nat) (luma chroma : Array Nat) (v : c.Writ
       (unstuff file (file.size - (p8 + (10 + 4))) (p8 + (10 + 4)) .empty #[]).toList n #[] = .ok blocks := by
     rw [us]; simpa [slotsOf] using scan
   show readImage file st _ (p8 + (10 + 4)) = _
-  simp only [readImage, fr, show (3 : UInt8).toNat = 3 from rfl, rs, res, single, List.map_cons, List.map_nil,
+  simp only [readImage, fr, np, show (3 : UInt8).toNat = 3 from rfl, List.length_cons, List.length_nil]
+  rw [ite_eq_right (by simp)]
+  simp only [rs, res, single, List.map_cons, List.map_nil,
     hn, iv, scan', rgb, compsOf, Bool.and_false]
 
 /-! ## 量子化 -/

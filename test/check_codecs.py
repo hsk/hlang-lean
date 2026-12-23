@@ -2,11 +2,11 @@
 """zlib・PNG・GIF・JPEG を、Python の zlib と Pillow を基準に照合する。
 
 使い方: python3 test/check_codecs.py [部分の名前 ...]   （省くと全部）
-部分は zlib PNG GIF JPEG書き出し JPEG読み込み JPEG破損 写真。互いに独立なので、別々に同時に走らせてよい。
+部分は zlib PNG GIF JPEG書き出し JPEG読み込み JPEG破損 JPEG段階 JPEG走査 JPEG段階破損 写真。互いに独立なので、別々に同時に走らせてよい。
 Pillow がなければ GIF・JPEG・写真の照合を飛ばして、そう表示する。
 道具が標準エラーに何か出したら（PANIC など）、終了コードが 0 でも失敗にする。
 """
-import io, math, os, random, struct, subprocess, sys, tempfile, zlib
+import io, math, os, random, shutil, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
 try:
@@ -385,15 +385,61 @@ def check_jpeg_decode(tmp):
         check_jpeg_read(tmp, f"{w}x{h} rgb", save_jpeg(im, quality=85, keep_rgb=True))
     # 扱わない形式は、エラーで断る
     im = jpeg_image("gradient", 40, 25)
-    for name, data in [("progressive", save_jpeg(im, progressive=True)), ("cmyk", save_jpeg(im.convert("CMYK")))]:
+    for name, data in [("cmyk", save_jpeg(im.convert("CMYK")))]:
         (tmp / "i.jpg").write_bytes(data)
         p = subprocess.run([str(TOOL), "jpeg", str(tmp / "i.jpg"), str(tmp / "raw")], capture_output=True)
         check(f"jpeg {name}: 断る", p.returncode == 1 and "未対応" in p.stderr.decode())
 
 
-def check_jpeg_broken(tmp):
-    good = save_jpeg(jpeg_image("noise", 40, 25), quality=70, restart_marker_blocks=2)
-    for k in range(600):
+def check_jpeg_progressive(tmp):
+    for w, h in JPEG_SIZES:
+        for kind in ("noise", "flat", "edges", "gradient"):
+            im = jpeg_image(kind, w, h)
+            for quality in (30, 90, 100):
+                for sub in ("4:4:4", "4:2:2", "4:2:0"):
+                    check_jpeg_read(tmp, f"プログレッシブ {kind} {w}x{h} q={quality} {sub}",
+                                    save_jpeg(im, quality=quality, subsampling=sub, progressive=True))
+        im = jpeg_image("noise", w, h)
+        check_jpeg_read(tmp, f"プログレッシブ {w}x{h} gray", save_jpeg(im.convert("L"), quality=85, progressive=True))
+        check_jpeg_read(tmp, f"プログレッシブ {w}x{h} restart",
+                        save_jpeg(im, quality=85, progressive=True, restart_marker_blocks=3))
+
+
+# cjpeg の -scans に渡す走査の分け方。(名前, プログレッシブか, 中身)
+SCAN_SCRIPTS = [
+    ("成分ごとのベースライン", False, "0; 1; 2;"),
+    ("輝度だけ別のベースライン", False, "0; 1 2;"),
+    ("範囲だけ分ける", True, "0,1,2: 0-0,0,0; 0: 1-5,0,0; 0: 6-63,0,0; 1: 1-63,0,0; 2: 1-63,0,0;"),
+    ("DC も成分ごと", True, "0: 0-0,0,1; 1: 0-0,0,0; 2: 0-0,0,1; 0: 0-0,1,0; 2: 0-0,1,0;"
+                          "0: 1-63,0,0; 1: 1-63,0,0; 2: 1-63,0,0;"),
+    ("4 段階の精度", True, "0,1,2: 0-0,0,3; 0,1,2: 0-0,3,2; 0,1,2: 0-0,2,1; 0,1,2: 0-0,1,0;"
+                         + "".join(f"{c}: 1-63,0,3; {c}: 1-63,3,2; {c}: 1-20,2,1; {c}: 21-63,2,1; {c}: 1-63,1,0;"
+                                   for c in range(3))),
+]
+
+
+def check_jpeg_scans(tmp):
+    """走査の分け方をいろいろ変える。libjpeg の cjpeg が要る"""
+    if not shutil.which("cjpeg"):
+        print("JPEG走査: cjpeg がないので飛ばした")
+        return
+    src, script = tmp / "s.ppm", tmp / "scans"
+    for w, h in [(5, 3), (37, 29), (100, 75)]:
+        for kind in ("noise", "gradient"):
+            jpeg_image(kind, w, h).save(src)
+            for name, progressive, text in SCAN_SCRIPTS:
+                script.write_text(text)
+                for sample in ("1x1,1x1,1x1", "2x2,1x1,1x1", "2x2,1x2,2x1", "1x1,2x2,1x1", "3x1,1x1,1x1"):
+                    for restart in ("0", "2B"):
+                        args = ["cjpeg", *(["-progressive"] if progressive else []), "-quality", "92",
+                                "-sample", sample, "-restart", restart, "-scans", str(script), str(src)]
+                        p = subprocess.run(args, capture_output=True)
+                        check(f"cjpeg {name}: {p.stderr[:200]}", p.returncode == 0)
+                        check_jpeg_read(tmp, f"走査 {name} {kind} {w}x{h} {sample} restart={restart}", p.stdout)
+
+
+def break_jpeg(tmp, good, rounds):
+    for k in range(rounds):
         b = bytearray(good)
         if k % 2:
             b = b[:random.randrange(len(b))]
@@ -402,6 +448,17 @@ def check_jpeg_broken(tmp):
                 b[random.randrange(2, len(b) if k % 4 else 640)] ^= 1 << random.randrange(8)
         (tmp / "i.jpg").write_bytes(bytes(b))
         tool_broken("jpeg", tmp / "i.jpg", tmp / "raw")
+
+
+def check_jpeg_broken(tmp):
+    im = jpeg_image("noise", 40, 25)
+    break_jpeg(tmp, save_jpeg(im, quality=70, restart_marker_blocks=2), 600)
+
+
+def check_jpeg_broken_progressive(tmp):
+    im = jpeg_image("noise", 40, 25)
+    break_jpeg(tmp, save_jpeg(im, quality=70, progressive=True), 400)
+    break_jpeg(tmp, save_jpeg(im, quality=70, progressive=True, restart_marker_blocks=2), 200)
 
 
 # ---- 写真 ----
@@ -420,6 +477,7 @@ def check_photo(tmp):
         check("写真 png: 読み込み", raw.read_bytes() == rgba)
         check("写真 png: 書き出し", Image.open(io.BytesIO(out.read_bytes())).convert("RGBA").tobytes() == rgba)
     check_jpeg_read(tmp, "写真", photo.read_bytes())
+    check_jpeg_read(tmp, "写真 プログレッシブ", save_jpeg(im.convert("RGB"), quality=90, progressive=True))
     for sampling in (444, 420):
         check_jpeg_write(tmp, "写真", im.convert("RGB"), 90, sampling)
     src.write_bytes(rgba)
@@ -436,7 +494,8 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         parts = [("zlib", check_zlib), ("PNG", check_png)] + ([("GIF", check_gif), ("JPEG書き出し", check_jpeg_encode), ("JPEG読み込み", check_jpeg_decode),
-            ("JPEG破損", check_jpeg_broken), ("写真", check_photo)] if Image else [])
+            ("JPEG破損", check_jpeg_broken), ("JPEG段階", check_jpeg_progressive),
+            ("JPEG走査", check_jpeg_scans), ("JPEG段階破損", check_jpeg_broken_progressive), ("写真", check_photo)] if Image else [])
         wanted = sys.argv[1:] or [name for name, _ in parts]
         if unknown := set(wanted) - {name for name, _ in parts}:
             sys.exit(f"照合できない部分: {' '.join(sorted(unknown))}")
