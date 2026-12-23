@@ -935,10 +935,13 @@ theorem analyze_writable (img : Image) (h : ImageOk img) (quality : Nat) (subsam
     obtain ⟨m, -, hb⟩ := hb
     exact (analyzeMcu_ok ..).2 b hb
 
+theorem encodeError_none (img : Image) (h : ImageOk img) : encodeError img = none := by
+  obtain ⟨⟨a, b⟩, ⟨c, d⟩, e, f⟩ := h
+  rw [encodeError, ite_eq_right (by omega), ite_eq_right (by omega)]
+
 theorem encode_eq (img : Image) (h : ImageOk img) (quality : Nat) (subsample : Bool) :
     encode img quality subsample = .ok (write (analyze img quality subsample)) := by
-  obtain ⟨⟨a, b⟩, ⟨c, d⟩, e, f⟩ := h
-  rw [encode, ite_eq_right (by omega), ite_eq_right (by omega)]
+  rw [encode, encodeError_none img h]
 
 /-- 条件を満たす画像は必ず書き出せる。読んだ結果は、量子化した係数から作った画像と同じ。
 つまり、情報が失われるのは `analyze` と `render` だけで、ファイルの読み書きでは何も失われない -/

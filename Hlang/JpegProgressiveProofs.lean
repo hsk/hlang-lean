@@ -1,10 +1,13 @@
 import Hlang.JpegProofs
+import Hlang.JpegProgressive
 
 /-!
-何回にも分けた走査（プログレッシブ）を読む部分の定理。
+プログレッシブについての定理。
 
 * `stepBlock_spec`: 仕様を満たすビット列なら、1 つのブロックに 1 回の走査を正しく重ねる
 * `stepBlocks_spec`: 走査 1 区間で、画像全体のブロックが仕様どおりに変わる
+* `parse_writeChecked`: 係数をプログレッシブのファイルに書いて読むと、元に戻る
+* `decode_encodeProgressive`: 画像を書いて読んだ結果は、ベースラインで書いたときと同じ
 -/
 
 namespace Hlang.Jpeg
@@ -285,5 +288,27 @@ theorem scanKind_range {prog n ss se ah al kind} (h : scanKind prog n ss se ah a
   all_goals first
     | cases h; done
     | (cases h; rcases hk with hk | hk <;> cases hk <;> omega)
+
+/-! ## 書き出し -/
+
+/-- 返すファイルは、どの場合も元の係数に戻る。読み直して確かめたものか、`parse_write` のもの -/
+theorem parse_writeChecked (c : Coeffs) (s : Nat) (luma chroma : Array Nat) (v : c.Writable s luma chroma) :
+    parse (writeChecked c) = .ok c := by
+  unfold writeChecked
+  simp only
+  split
+  · next c' e =>
+    split
+    · next same => rw [e, same]
+    · exact parse_write c s luma chroma v
+  · exact parse_write c s luma chroma v
+
+/-- 条件を満たす画像は必ず書き出せる。読んだ結果は、ベースラインで書いたときと同じ -/
+theorem decode_encodeProgressive (img : Image) (h : ImageOk img) (quality : Nat) (subsample : Bool) :
+    ∃ file, encodeProgressive img quality subsample = .ok file ∧
+      parse file = .ok (analyze img quality subsample) ∧
+      decode file = .ok (render (analyze img quality subsample)) := by
+  have p := parse_writeChecked _ _ _ _ (analyze_writable img h quality subsample)
+  exact ⟨_, by rw [encodeProgressive, encodeError_none img h], p, by rw [decode, p]⟩
 
 end Hlang.Jpeg

@@ -49,7 +49,7 @@ SWI-Prolog で書いた zlib・PNG（`others/prolog/`）と、PNG・zlib の仕�
 
 256 色の BMP（無圧縮と RLE8）の実装と、最短の RLE8 の証明は [docs/bmp.md](docs/bmp.md) にあります。
 
-JPEG の読み書き（読むのはベースラインとプログレッシブ、書くのはベースライン）と、量子化した係数がファイルを通しても変わらないことの証明は [docs/jpeg.md](docs/jpeg.md) にあります。
+JPEG の読み書き（ベースラインとプログレッシブ）と、量子化した係数がファイルを通しても変わらないことの証明は [docs/jpeg.md](docs/jpeg.md) にあります。
 
 | 版 | 場所 |
 |---|---|

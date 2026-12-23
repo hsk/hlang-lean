@@ -3,7 +3,7 @@ import Hlang.Png
 /-!
 JPEG（ベースライン、ハフマン符号）の読み書き（外部ライブラリなし）。
 
-* `encode`: RGBA を Y, Cb, Cr にして書く。色差は間引かない（4:4:4）か、縦横を半分にする（4:2:0）。
+* `encode`: ベースラインで書く（プログレッシブは `Hlang.JpegProgressive`）。RGBA を Y, Cb, Cr にして書く。色差は間引かない（4:4:4）か、縦横を半分にする（4:2:0）。
   JPEG に透明度はないので、A は捨てる。符号表は規格の付属書 K の例を使う。
 * `decode`: 1 成分（グレー）か 3 成分のものを読む。ベースラインとプログレッシブのどちらでもよく、
   間引き方、リスタート、走査の分け方は自由。算術符号、12 ビット、CMYK は扱わない。
@@ -1089,11 +1089,17 @@ def analyze (img : Image) (quality : Nat) (subsample : Bool) : Coeffs :=
     blocks := ((List.range (across * down)).flatMap fun m =>
       analyzeMcu subsample ys cbs crs luma chroma (m % across) (m / across)).toArray }
 
-/-- 画像を JPEG にする。`quality` は 1〜100、`subsample` は色差を縦横半分にするか -/
-def encode (img : Image) (quality : Nat := 90) (subsample : Bool := false) : Except String ByteArray :=
+/-- 書き出せない理由 -/
+def encodeError (img : Image) : Option String :=
   if img.width = 0 ∨ img.height = 0 ∨ 65535 < img.width ∨ 65535 < img.height ∨
-      Png.maxPixels < img.width * img.height then .error "画像の大きさが範囲外"
-  else if img.rgba.size ≠ img.width * img.height * 4 then .error "画素データの長さが合わない"
-  else .ok (write (analyze img quality subsample))
+      Png.maxPixels < img.width * img.height then some "画像の大きさが範囲外"
+  else if img.rgba.size ≠ img.width * img.height * 4 then some "画素データの長さが合わない"
+  else none
+
+/-- 画像をベースラインの JPEG にする。`quality` は 1〜100、`subsample` は色差を縦横半分にするか -/
+def encode (img : Image) (quality : Nat := 90) (subsample : Bool := false) : Except String ByteArray :=
+  match encodeError img with
+  | some e => .error e
+  | none => .ok (write (analyze img quality subsample))
 
 end Hlang.Jpeg

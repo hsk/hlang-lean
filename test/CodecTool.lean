@@ -1,7 +1,7 @@
 import Hlang.Zlib
 import Hlang.Png
 import Hlang.Gif
-import Hlang.Jpeg
+import Hlang.JpegProgressive
 
 /-! `test/check_codecs.py` が呼ぶ道具。最後の引数は、どれも出力先のファイル -/
 
@@ -45,10 +45,13 @@ def main : List String → IO Unit
   | ["jpeg", i, raw] => do
     let img ← ok (Jpeg.decode (← read i))
     write raw (s!"{img.width} {img.height}\n".toUTF8 ++ img.rgba)
-  -- 生の RGBA を JPEG にする。sampling は 444 か 420
-  | ["jpeg-from-rgba", w, h, quality, sampling, i, o] => do
+  -- 生の RGBA を JPEG にする。sampling は 444 か 420、mode は baseline か progressive
+  | ["jpeg-from-rgba", w, h, quality, sampling, mode, i, o] => do
     let some width := w.toNat? | throw <| IO.userError "幅が数でない"
     let some height := h.toNat? | throw <| IO.userError "高さが数でない"
     let some quality := quality.toNat? | throw <| IO.userError "品質が数でない"
-    write o (← ok (Jpeg.encode { width, height, rgba := ← read i } quality (sampling == "420")))
+    let img : Jpeg.Image := { width, height, rgba := ← read i }
+    let subsample := sampling == "420"
+    write o (← ok (if mode == "progressive" then Jpeg.encodeProgressive img quality subsample
+      else Jpeg.encode img quality subsample))
   | _ => throw <| IO.userError "引数が違う"

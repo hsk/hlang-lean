@@ -2,7 +2,8 @@
 """zlib・PNG・GIF・JPEG を、Python の zlib と Pillow を基準に照合する。
 
 使い方: python3 test/check_codecs.py [部分の名前 ...]   （省くと全部）
-部分は zlib PNG GIF JPEG書き出し JPEG読み込み JPEG破損 JPEG段階 JPEG走査 JPEG段階破損 写真。互いに独立なので、別々に同時に走らせてよい。
+部分は zlib PNG GIF JPEG書き出し JPEG読み込み JPEG破損 JPEG段階 JPEG段階書き出し
+JPEG走査 JPEG段階破損 写真。互いに独立なので、別々に同時に走らせてよい。
 Pillow がなければ GIF・JPEG・写真の照合を飛ばして、そう表示する。
 道具が標準エラーに何か出したら（PANIC など）、終了コードが 0 でも失敗にする。
 """
@@ -353,12 +354,13 @@ def check_jpeg_read(tmp, name, data):
         check(f"jpeg {name}: 画素", body == im.convert("RGBA").tobytes())
 
 
-def check_jpeg_write(tmp, name, im, quality, sampling):
+def check_jpeg_write(tmp, name, im, quality, sampling, progressive=False):
     """書いたバイト列が Pillow と完全に同じか"""
     src, out = tmp / "p.rgba", tmp / "o.jpg"
     src.write_bytes(im.convert("RGBA").tobytes())
-    if tool("jpeg-from-rgba", *im.size, quality, sampling, src, out):
-        same = save_jpeg(im, quality=quality, subsampling="4:4:4" if sampling == 444 else "4:2:0")
+    if tool("jpeg-from-rgba", *im.size, quality, sampling, "progressive" if progressive else "baseline", src, out):
+        same = save_jpeg(im, quality=quality, subsampling="4:4:4" if sampling == 444 else "4:2:0",
+                         progressive=progressive)
         check(f"jpeg {name} q={quality} {sampling}: 書き出し", out.read_bytes() == same)
         check_jpeg_read(tmp, f"{name} q={quality} {sampling} 読み直し", out.read_bytes())
 
@@ -373,6 +375,19 @@ def check_jpeg_encode(tmp):
             for quality in (1, 30, 75, 95, 100):
                 for sampling in (444, 420):
                     check_jpeg_write(tmp, f"{kind} {w}x{h}", im, quality, sampling)
+
+
+def check_jpeg_encode_progressive(tmp):
+    """Pillow と同じバイト列なら、確かめに失敗してベースラインに落ちたことはない"""
+    for w, h in JPEG_SIZES:
+        for kind in ("noise", "flat", "edges", "gradient"):
+            im = jpeg_image(kind, w, h)
+            for quality in (1, 30, 75, 95, 100):
+                for sampling in (444, 420):
+                    check_jpeg_write(tmp, f"プログレッシブ {kind} {w}x{h}", im, quality, sampling, True)
+    # 32767 を超えて続く空のブロックと、足すビットをためる上限
+    check_jpeg_write(tmp, "プログレッシブ 大きい平らな画像", jpeg_image("flat", 1600, 1500), 90, 444, True)
+    check_jpeg_write(tmp, "プログレッシブ 大きいノイズ", jpeg_image("noise", 300, 200), 100, 420, True)
 
 
 def check_jpeg_decode(tmp):
@@ -479,7 +494,8 @@ def check_photo(tmp):
     check_jpeg_read(tmp, "写真", photo.read_bytes())
     check_jpeg_read(tmp, "写真 プログレッシブ", save_jpeg(im.convert("RGB"), quality=90, progressive=True))
     for sampling in (444, 420):
-        check_jpeg_write(tmp, "写真", im.convert("RGB"), 90, sampling)
+        for progressive in (False, True):
+            check_jpeg_write(tmp, "写真", im.convert("RGB"), 90, sampling, progressive)
     src.write_bytes(rgba)
     if tool("compress", src, out):
         check("写真 zlib: Python で展開", zlib.decompress(out.read_bytes()) == rgba)
@@ -495,6 +511,7 @@ def main():
         tmp = Path(d)
         parts = [("zlib", check_zlib), ("PNG", check_png)] + ([("GIF", check_gif), ("JPEG書き出し", check_jpeg_encode), ("JPEG読み込み", check_jpeg_decode),
             ("JPEG破損", check_jpeg_broken), ("JPEG段階", check_jpeg_progressive),
+            ("JPEG段階書き出し", check_jpeg_encode_progressive),
             ("JPEG走査", check_jpeg_scans), ("JPEG段階破損", check_jpeg_broken_progressive), ("写真", check_photo)] if Image else [])
         wanted = sys.argv[1:] or [name for name, _ in parts]
         if unknown := set(wanted) - {name for name, _ in parts}:
