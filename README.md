@@ -49,6 +49,8 @@ SWI-Prolog で書いた zlib・PNG（`others/prolog/`）と、PNG・zlib の仕�
 
 256 色の BMP（無圧縮と RLE8）の実装と、最短の RLE8 の証明は [docs/bmp.md](docs/bmp.md) にあります。
 
+JPEG（ベースライン）の読み書きと、量子化した係数がファイルを通しても変わらないことの証明は [docs/jpeg.md](docs/jpeg.md) にあります。
+
 | 版 | 場所 |
 |---|---|
 | Lean | `Hlang/Asm.lean` |
@@ -75,7 +77,7 @@ SWI-Prolog で書いた zlib・PNG（`others/prolog/`）と、PNG・zlib の仕�
 lake build                 # Lean 版をビルド
 lake test                  # 全 703 命令を照合（Lean だけでよい）
 python3 bench/check.py     # 全版を照合
-python3 test/check_codecs.py  # zlib・PNG・GIF を照合（GIF は Pillow が必要）
+python3 test/check_codecs.py  # zlib・PNG・GIF・JPEG を照合（GIF と JPEG は Pillow が必要）
 python3 bench/run.py > results/名前.md   # 全版を測る（ビルドし直すので数分かかる）
 python3 bench/sizes.py > results/名前-sizes.md  # ビルド用ディレクトリの内訳を測る
 ```

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""zlib・PNG・GIF を、Python の zlib と Pillow を基準に照合する。
+"""zlib・PNG・GIF・JPEG を、Python の zlib と Pillow を基準に照合する。
 
-使い方: python3 test/check_codecs.py
-Pillow がなければ GIF の照合だけ飛ばして、そう表示する。
+使い方: python3 test/check_codecs.py [部分の名前 ...]   （省くと全部）
+部分は zlib PNG GIF JPEG書き出し JPEG読み込み JPEG破損 写真。互いに独立なので、別々に同時に走らせてよい。
+Pillow がなければ GIF・JPEG・写真の照合を飛ばして、そう表示する。
 道具が標準エラーに何か出したら（PANIC など）、終了コードが 0 でも失敗にする。
 """
 import io, math, os, random, struct, subprocess, sys, tempfile, zlib
@@ -35,7 +36,8 @@ def tool(*args):
 def tool_broken(*args):
     """壊れた入力。エラーで終わるのはよいが、異常終了と PANIC は失敗"""
     p = subprocess.run([str(TOOL), *map(str, args)], capture_output=True, timeout=300)
-    check(f"{args[0]}: 壊れた入力で異常終了", p.returncode in (0, 1) and b"PANIC" not in p.stderr)
+    check(f"{args[0]}: 壊れた入力で異常終了（{p.returncode}） {p.stderr[:300].decode('utf-8', 'replace')}",
+          p.returncode in (0, 1) and b"PANIC" not in p.stderr)
 
 
 # ---- zlib ----
@@ -320,6 +322,88 @@ def check_gif(tmp):
             check(f"gif 減色 {name}: PSNR {value:.1f} < {threshold}", value >= threshold)
 
 
+# ---- JPEG ----
+
+def jpeg_image(kind, w, h):
+    if kind == "noise":
+        return Image.frombytes("RGB", (w, h), random.randbytes(w * h * 3))
+    if kind == "flat":
+        return Image.new("RGB", (w, h), (200, 30, 90))
+    if kind == "edges":  # 係数が大きくなる、白黒の細かい模様
+        return Image.frombytes("RGB", (w, h), bytes(
+            255 * ((x // 2 + y // 3) % 2) for y in range(h) for x in range(w) for _ in range(3)))
+    return Image.frombytes("RGB", (w, h), bytes(
+        v & 255 for y in range(h) for x in range(w) for v in (x * 3, y * 5, (x + y) * 2)))
+
+
+def save_jpeg(im, **options):
+    b = io.BytesIO()
+    im.save(b, "JPEG", **options)
+    return b.getvalue()
+
+
+def check_jpeg_read(tmp, name, data):
+    """読んだ画素が Pillow と完全に同じか"""
+    src, raw = tmp / "i.jpg", tmp / "raw"
+    src.write_bytes(data)
+    if tool("jpeg", src, raw):
+        header, body = raw.read_bytes().split(b"\n", 1)
+        im = Image.open(io.BytesIO(data))
+        check(f"jpeg {name}: 大きさ", tuple(map(int, header.split())) == im.size)
+        check(f"jpeg {name}: 画素", body == im.convert("RGBA").tobytes())
+
+
+def check_jpeg_write(tmp, name, im, quality, sampling):
+    """書いたバイト列が Pillow と完全に同じか"""
+    src, out = tmp / "p.rgba", tmp / "o.jpg"
+    src.write_bytes(im.convert("RGBA").tobytes())
+    if tool("jpeg-from-rgba", *im.size, quality, sampling, src, out):
+        same = save_jpeg(im, quality=quality, subsampling="4:4:4" if sampling == 444 else "4:2:0")
+        check(f"jpeg {name} q={quality} {sampling}: 書き出し", out.read_bytes() == same)
+        check_jpeg_read(tmp, f"{name} q={quality} {sampling} 読み直し", out.read_bytes())
+
+
+JPEG_SIZES = [(1, 1), (2, 3), (5, 4), (8, 8), (9, 7), (16, 16), (17, 33), (40, 25), (100, 75)]
+
+
+def check_jpeg_encode(tmp):
+    for w, h in JPEG_SIZES:
+        for kind in ("noise", "flat", "edges", "gradient"):
+            im = jpeg_image(kind, w, h)
+            for quality in (1, 30, 75, 95, 100):
+                for sampling in (444, 420):
+                    check_jpeg_write(tmp, f"{kind} {w}x{h}", im, quality, sampling)
+
+
+def check_jpeg_decode(tmp):
+    for w, h in JPEG_SIZES:
+        im = jpeg_image("noise", w, h)
+        for sub in ("4:4:4", "4:2:2", "4:2:0"):
+            check_jpeg_read(tmp, f"{w}x{h} {sub} optimize", save_jpeg(im, quality=80, subsampling=sub, optimize=True))
+            check_jpeg_read(tmp, f"{w}x{h} {sub} restart", save_jpeg(im, quality=80, subsampling=sub, restart_marker_blocks=3))
+        check_jpeg_read(tmp, f"{w}x{h} gray", save_jpeg(im.convert("L"), quality=85))
+        check_jpeg_read(tmp, f"{w}x{h} rgb", save_jpeg(im, quality=85, keep_rgb=True))
+    # 扱わない形式は、エラーで断る
+    im = jpeg_image("gradient", 40, 25)
+    for name, data in [("progressive", save_jpeg(im, progressive=True)), ("cmyk", save_jpeg(im.convert("CMYK")))]:
+        (tmp / "i.jpg").write_bytes(data)
+        p = subprocess.run([str(TOOL), "jpeg", str(tmp / "i.jpg"), str(tmp / "raw")], capture_output=True)
+        check(f"jpeg {name}: 断る", p.returncode == 1 and "未対応" in p.stderr.decode())
+
+
+def check_jpeg_broken(tmp):
+    good = save_jpeg(jpeg_image("noise", 40, 25), quality=70, restart_marker_blocks=2)
+    for k in range(600):
+        b = bytearray(good)
+        if k % 2:
+            b = b[:random.randrange(len(b))]
+        else:
+            for _ in range(1 + k % 5):
+                b[random.randrange(2, len(b) if k % 4 else 640)] ^= 1 << random.randrange(8)
+        (tmp / "i.jpg").write_bytes(bytes(b))
+        tool_broken("jpeg", tmp / "i.jpg", tmp / "raw")
+
+
 # ---- 写真 ----
 
 def check_photo(tmp):
@@ -335,6 +419,9 @@ def check_photo(tmp):
     if tool("png", src, raw, out):
         check("写真 png: 読み込み", raw.read_bytes() == rgba)
         check("写真 png: 書き出し", Image.open(io.BytesIO(out.read_bytes())).convert("RGBA").tobytes() == rgba)
+    check_jpeg_read(tmp, "写真", photo.read_bytes())
+    for sampling in (444, 420):
+        check_jpeg_write(tmp, "写真", im.convert("RGB"), 90, sampling)
     src.write_bytes(rgba)
     if tool("compress", src, out):
         check("写真 zlib: Python で展開", zlib.decompress(out.read_bytes()) == rgba)
@@ -346,15 +433,22 @@ def check_photo(tmp):
 def main():
     if subprocess.run(["lake", "build", "codectool"], cwd=ROOT).returncode != 0:
         sys.exit("ビルドに失敗")
-    random.seed(1)
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        for name, f in [("zlib", check_zlib), ("PNG", check_png)] + ([("GIF", check_gif), ("写真", check_photo)] if Image else []):
+        parts = [("zlib", check_zlib), ("PNG", check_png)] + ([("GIF", check_gif), ("JPEG書き出し", check_jpeg_encode), ("JPEG読み込み", check_jpeg_decode),
+            ("JPEG破損", check_jpeg_broken), ("写真", check_photo)] if Image else [])
+        wanted = sys.argv[1:] or [name for name, _ in parts]
+        if unknown := set(wanted) - {name for name, _ in parts}:
+            sys.exit(f"照合できない部分: {' '.join(sorted(unknown))}")
+        for name, f in parts:
+            if name not in wanted:
+                continue
+            random.seed(1)
             before = len(failures)
             f(tmp)
             print(f"{name}: 失敗 {len(failures) - before}")
     if not Image:
-        print("GIF: Pillow がないので飛ばした（python3 -m pip install pillow）")
+        print("GIF・JPEG・写真: Pillow がないので飛ばした（python3 -m pip install pillow）")
     sys.exit(1 if failures else 0)
 
 

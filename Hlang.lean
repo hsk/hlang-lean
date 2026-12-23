@@ -22,3 +22,6 @@ import Hlang.Bmp
 import Hlang.BmpSpec
 import Hlang.BmpProofs
 import Hlang.BmpCost
+import Hlang.Jpeg
+import Hlang.JpegSpec
+import Hlang.JpegProofs
