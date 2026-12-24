@@ -649,12 +649,12 @@ def splitScan : (n : Nat) → List UInt8 → Except String (List (Nat × Nat) ×
   | _, _ => .error "走査の指定が不正"
 
 /-- 走査に出てくる成分 -/
-structure ScanComp where
+structure ScanComp (Table : Type := Huff) where
   h : Nat
   v : Nat
   /-- MCU の中で、この成分が始まる番号 -/
   offset : Nat
-  slot : Slot Huff
+  slot : Slot Table
 
 /-- 画像全体での、ブロックの並べ方 -/
 structure Grid where
@@ -669,7 +669,7 @@ def Grid.across (g : Grid) : Nat := ceilDiv g.width (8 * g.hmax)
 def Grid.down (g : Grid) : Nat := ceilDiv g.height (8 * g.vmax)
 
 /-- 走査がブロックをたどる順。成分が 1 つなら、画像の中にあるブロックだけを、行ごとに左から -/
-def scanOrder (g : Grid) : List ScanComp → List (Nat × Slot Huff)
+def scanOrder {T : Type} (g : Grid) : List (ScanComp T) → List (Nat × Slot T)
   | [c] =>
     let bw := ceilDiv (ceilDiv (g.width * c.h) g.hmax) 8
     let bh := ceilDiv (ceilDiv (g.height * c.v) g.vmax) 8
@@ -679,6 +679,21 @@ def scanOrder (g : Grid) : List ScanComp → List (Nat × Slot Huff)
       ((y / c.v * g.across + x / c.h) * g.per + c.offset + y % c.v * c.h + x % c.h, c.slot)
   | comps => (List.range (g.across * g.down)).flatMap fun m =>
       comps.flatMap fun c => (List.range (c.h * c.v)).map fun j => (m * g.per + c.offset + j, c.slot)
+
+/-- 画像データの読み方。速い版（`Hlang.JpegFast`）は、ここだけを差し替える -/
+structure Engine where
+  unstuff : (file : ByteArray) → (pos : Nat) → List ByteArray
+  /-- 全成分が入った、ベースラインの 1 回の走査。引数は `readScan` と同じ -/
+  scan : List (Slot Huff) → (interval : Nat) → List ByteArray → (mcus : Nat) →
+    Except String (Array (Array Int))
+  /-- 何回にも分けた走査の 1 回。`size` は `stepSegments` と同じ -/
+  step : Kind → (size : Nat) → List ByteArray → Grid → List ScanComp → Array (Array Int) →
+    Except String (Array (Array Int))
+
+def plain : Engine where
+  unstuff file pos := (unstuff file (file.size - pos) pos .empty #[]).toList
+  scan slots interval segs mcus := readScan slots interval segs mcus #[]
+  step kind size segs g comps blocks := stepSegments kind size segs (scanOrder g comps) blocks
 
 /-- `pos` から後ろで、画像データを終わらせるマーカーの位置。なければファイルの大きさ -/
 def scanEnd (file : ByteArray) : (fuel pos : Nat) → Nat
@@ -705,14 +720,16 @@ def withOffsets : (offset : Nat) → List FrameComp → List (FrameComp × Nat)
   | offset, c :: rest => (c, offset) :: withOffsets (offset + c.2.1 * c.2.2.1) rest
 
 /-- 走査 1 回を重ねる -/
-def stepScan (file : ByteArray) (st : State) (g : Grid) (comps : List FrameComp) (body : List UInt8)
+def stepScan (engine : Engine) (file : ByteArray) (st : State) (g : Grid) (comps : List FrameComp) (body : List UInt8)
     (pos : Nat) (done : Partial) : Except String Partial := do
   let n :: rest := body | throw "走査の指定が不正"
   if n = 0 ∨ comps.length < n.toNat then throw "走査の指定が不正"
-  if maxScans ≤ done.scans then throw "走査が多すぎる"
+  -- ここで分けておくと、速い版がブロックをその場で書き換えられる
+  let ⟨blocks, latched, scans⟩ := done
+  if maxScans ≤ scans then throw "走査が多すぎる"
   let (picks, ss, se, a) ← splitScan n.toNat rest
   let kind ← scanKind st.progressive n.toNat ss.toNat se.toNat (a.toNat / 16) (a.toNat % 16)
-  let mut quants := done.quants
+  let mut quants := latched
   let mut found : List ScanComp := []
   for (id, t) in picks do
     let some i := (withOffsets 0 comps).findIdx? (·.1.1 == id) | throw "走査の成分がフレームにない"
@@ -724,12 +741,11 @@ def stepScan (file : ByteArray) (st : State) (g : Grid) (comps : List FrameComp)
     let table (k : Nat) : Huff := (st.huffs.lookup k).getD ⟨[], #[]⟩
     found := found ++ [⟨h, v, offset, ⟨i, table (t / 16), table (16 + t % 16)⟩⟩]
   let perMcu := if found.length = 1 then 1 else (found.map fun c => c.h * c.v).sum
-  let segs := unstuff file (file.size - pos) pos .empty #[]
-  let blocks ← stepSegments kind (st.interval * perMcu) segs.toList (scanOrder g found) done.blocks
-  return { blocks, quants, scans := done.scans + 1 }
+  let blocks ← engine.step kind (st.interval * perMcu) (engine.unstuff file pos) g found blocks
+  return { blocks, quants, scans := scans + 1 }
 
 /-- `pos` から、走査とその間の区間を、終わりの印まで順に読む -/
-def readScans (file : ByteArray) (g : Grid) (comps : List FrameComp) :
+def readScans (engine : Engine) (file : ByteArray) (g : Grid) (comps : List FrameComp) :
     (fuel pos : Nat) → State → Partial → Except String Partial
   | 0, _, _, _ => .error "区間が多すぎる"
   | fuel + 1, pos, st, done =>
@@ -737,7 +753,7 @@ def readScans (file : ByteArray) (g : Grid) (comps : List FrameComp) :
     else if file[pos]! ≠ 0xff then .error "マーカーがない"
     else
       let marker := file[pos + 1]!
-      if marker = 0xff then readScans file g comps fuel (pos + 1) st done
+      if marker = 0xff then readScans engine file g comps fuel (pos + 1) st done
       else if marker = 0xd9 then .ok done
       else if file.size < pos + 4 then .error "ファイルが途中で終わっている"
       else
@@ -747,15 +763,15 @@ def readScans (file : ByteArray) (g : Grid) (comps : List FrameComp) :
         else
           let body := (file.extract (pos + 4) next).data.toList
           if marker = 0xda then
-            match stepScan file st g comps body next done with
-            | .ok done => readScans file g comps fuel (scanEnd file (file.size - next) next) st done
+            match stepScan engine file st g comps body next done with
+            | .ok done => readScans engine file g comps fuel (scanEnd file (file.size - next) next) st done
             | .error e => .error e
           else match readSegment marker body st with
-            | .ok st => readScans file g comps fuel next st done
+            | .ok st => readScans engine file g comps fuel next st done
             | .error e => .error e
 
 /-- 走査が何回もあるファイル。`pos` は最初の走査の区間の位置 -/
-def readMulti (file : ByteArray) (st : State) (f : Frame) (pos : Nat) : Except String Coeffs := do
+def readMulti (engine : Engine) (file : ByteArray) (st : State) (f : Frame) (pos : Nat) : Except String Coeffs := do
   -- 成分が 1 つなら、間引きの比には意味がない
   let comps := match f.comps with
     | [(id, _, _, q)] => [(id, 1, 1, q)]
@@ -765,7 +781,7 @@ def readMulti (file : ByteArray) (st : State) (f : Frame) (pos : Nat) : Except S
   let per := (comps.map fun c => c.2.1 * c.2.2.1).sum
   let g : Grid := ⟨f.width, f.height, hmax, vmax, per⟩
   let empty := Array.replicate (g.across * g.down * per) (Array.replicate 64 (0 : Int))
-  let done ← readScans file g comps file.size pos st ⟨empty, Array.replicate comps.length none, 0⟩
+  let done ← readScans engine file g comps file.size pos st ⟨empty, Array.replicate comps.length none, 0⟩
   let comps' ← (comps.zip done.quants.toList).mapM fun ((_, h, v, _), q) =>
     match q with
     | some quant => pure (Component.mk h v quant)
@@ -774,11 +790,11 @@ def readMulti (file : ByteArray) (st : State) (f : Frame) (pos : Nat) : Except S
            rgb := comps.length == 3 && isRgb st (comps.map (·.1)), blocks := done.blocks }
 
 /-- 走査の区間 `body` と、`pos` から始まる画像データ -/
-def readImage (file : ByteArray) (st : State) (body : List UInt8) (pos : Nat) : Except String Coeffs :=
+def readImage (engine : Engine) (file : ByteArray) (st : State) (body : List UInt8) (pos : Nat) : Except String Coeffs :=
   match st.frame, body with
   | some f, n :: rest =>
     if st.progressive = true ∨ n.toNat < f.comps.length then
-      readMulti file st f (pos - (body.length + 4))
+      readMulti engine file st f (pos - (body.length + 4))
     else match readScanComps n.toNat rest with
     | .error e => .error e
     | .ok scan =>
@@ -788,8 +804,7 @@ def readImage (file : ByteArray) (st : State) (body : List UInt8) (pos : Nat) : 
         let found := single found
         let comps := found.map (·.1)
         let (across, down) := mcuCount f.width f.height comps
-        let segs := unstuff file (file.size - pos) pos .empty #[]
-        match readScan (layout found) st.interval segs.toList (across * down) #[] with
+        match engine.scan (layout found) st.interval (engine.unstuff file pos) (across * down) with
         | .error e => .error e
         | .ok blocks =>
           .ok { width := f.width, height := f.height, comps, rgb := f.comps.length == 3 && isRgb st (f.comps.map (·.1)), blocks }
@@ -797,29 +812,31 @@ def readImage (file : ByteArray) (st : State) (body : List UInt8) (pos : Nat) : 
   | _, [] => .error "走査の指定が不正"
 
 /-- `pos` から区間を順に読む。`fuel` は区間の数の上限 -/
-def readSegments (file : ByteArray) : (fuel pos : Nat) → State → Except String Coeffs
+def readSegments (engine : Engine) (file : ByteArray) : (fuel pos : Nat) → State → Except String Coeffs
   | 0, _, _ => .error "区間が多すぎる"
   | fuel + 1, pos, st =>
     if file.size < pos + 4 then .error "ファイルが途中で終わっている"
     else if file[pos]! ≠ 0xff then .error "マーカーがない"
     else
       let marker := file[pos + 1]!
-      if marker = 0xff then readSegments file fuel (pos + 1) st
+      if marker = 0xff then readSegments engine file fuel (pos + 1) st
       else if marker = 0xd9 then .error "画像データがない"
       else
         let len := nat16 file[pos + 2]! file[pos + 3]!
         if len < 2 ∨ file.size < pos + 2 + len then .error "区間の長さが不正"
         else
           let body := (file.extract (pos + 4) (pos + 2 + len)).data.toList
-          if marker = 0xda then readImage file st body (pos + 2 + len)
+          if marker = 0xda then readImage engine file st body (pos + 2 + len)
           else match readSegment marker body st with
-            | .ok st => readSegments file fuel (pos + 2 + len) st
+            | .ok st => readSegments engine file fuel (pos + 2 + len) st
             | .error e => .error e
 
-/-- ファイルから係数を取り出す -/
-def parse (file : ByteArray) : Except String Coeffs :=
-  if 2 ≤ file.size ∧ file[0]! = 0xff ∧ file[1]! = 0xd8 then readSegments file file.size 2 {}
+def parseWith (engine : Engine) (file : ByteArray) : Except String Coeffs :=
+  if 2 ≤ file.size ∧ file[0]! = 0xff ∧ file[1]! = 0xd8 then readSegments engine file file.size 2 {}
   else .error "JPEG ではない"
+
+/-- ファイルから係数を取り出す -/
+def parse (file : ByteArray) : Except String Coeffs := parseWith plain file
 
 /-! ## DCT
 

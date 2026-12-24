@@ -5,6 +5,7 @@
 部分は zlib PNG GIF JPEG書き出し JPEG読み込み JPEG破損 JPEG段階 JPEG段階書き出し
 JPEG走査 JPEG段階破損 写真。互いに独立なので、別々に同時に走らせてよい。
 Pillow がなければ GIF・JPEG・写真の照合を飛ばして、そう表示する。
+JPEG は元の版と速い版の両方で処理し、結果が違えば道具が標準エラーに出す。
 道具が標準エラーに何か出したら（PANIC など）、終了コードが 0 でも失敗にする。
 """
 import io, math, os, random, shutil, struct, subprocess, sys, tempfile, zlib
@@ -347,7 +348,7 @@ def check_jpeg_read(tmp, name, data):
     """読んだ画素が Pillow と完全に同じか"""
     src, raw = tmp / "i.jpg", tmp / "raw"
     src.write_bytes(data)
-    if tool("jpeg", src, raw):
+    if tool("jpeg", "both", src, raw):
         header, body = raw.read_bytes().split(b"\n", 1)
         im = Image.open(io.BytesIO(data))
         check(f"jpeg {name}: 大きさ", tuple(map(int, header.split())) == im.size)
@@ -358,7 +359,7 @@ def check_jpeg_write(tmp, name, im, quality, sampling, progressive=False):
     """書いたバイト列が Pillow と完全に同じか"""
     src, out = tmp / "p.rgba", tmp / "o.jpg"
     src.write_bytes(im.convert("RGBA").tobytes())
-    if tool("jpeg-from-rgba", *im.size, quality, sampling, "progressive" if progressive else "baseline", src, out):
+    if tool("jpeg-from-rgba", "both", *im.size, quality, sampling, "progressive" if progressive else "baseline", src, out):
         same = save_jpeg(im, quality=quality, subsampling="4:4:4" if sampling == 444 else "4:2:0",
                          progressive=progressive)
         check(f"jpeg {name} q={quality} {sampling}: 書き出し", out.read_bytes() == same)
@@ -402,7 +403,7 @@ def check_jpeg_decode(tmp):
     im = jpeg_image("gradient", 40, 25)
     for name, data in [("cmyk", save_jpeg(im.convert("CMYK")))]:
         (tmp / "i.jpg").write_bytes(data)
-        p = subprocess.run([str(TOOL), "jpeg", str(tmp / "i.jpg"), str(tmp / "raw")], capture_output=True)
+        p = subprocess.run([str(TOOL), "jpeg", "both", str(tmp / "i.jpg"), str(tmp / "raw")], capture_output=True)
         check(f"jpeg {name}: 断る", p.returncode == 1 and "未対応" in p.stderr.decode())
 
 
@@ -462,7 +463,7 @@ def break_jpeg(tmp, good, rounds):
             for _ in range(1 + k % 5):
                 b[random.randrange(2, len(b) if k % 4 else 640)] ^= 1 << random.randrange(8)
         (tmp / "i.jpg").write_bytes(bytes(b))
-        tool_broken("jpeg", tmp / "i.jpg", tmp / "raw")
+        tool_broken("jpeg", "both", tmp / "i.jpg", tmp / "raw")
 
 
 def check_jpeg_broken(tmp):

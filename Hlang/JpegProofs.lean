@@ -584,10 +584,10 @@ theorem segment_length (m : UInt8) (body : List UInt8) : (segment m body).length
 theorem readSegments_at (file : ByteArray) (fuel pos : Nat) (st : State) (m : UInt8) (body rest : List UInt8)
     (h : file.data.toList.drop pos = segment m body ++ rest) (hm : m ≠ 0xff ∧ m ≠ 0xd9)
     (len : body.length + 2 < 65536) :
-    readSegments file (fuel + 1) pos st =
-      (if m = 0xda then readImage file st body (pos + (body.length + 4))
+    readSegments plain file (fuel + 1) pos st =
+      (if m = 0xda then readImage plain file st body (pos + (body.length + 4))
        else match readSegment m body st with
-        | .ok st => readSegments file fuel (pos + (body.length + 4)) st
+        | .ok st => readSegments plain file fuel (pos + (body.length + 4)) st
         | .error e => .error e) := by
   have size : pos + (body.length + 4) ≤ file.size := by
     have := congrArg List.length h
@@ -613,7 +613,7 @@ theorem readSegments_step (file : ByteArray) (fuel pos : Nat) (st st' : State) (
     (hm : m ≠ 0xff ∧ m ≠ 0xd9 ∧ m ≠ 0xda) (len : body.length + 2 < 65536)
     (hs : readSegment m body st = .ok st') :
     ∃ pos', file.data.toList.drop pos' = rest ∧
-      readSegments file (fuel + 1) pos st = readSegments file fuel pos' st' := by
+      readSegments plain file (fuel + 1) pos st = readSegments plain file fuel pos' st' := by
   refine ⟨pos + (body.length + 4), ?_, ?_⟩
   · rw [← List.drop_drop, h, List.drop_left' (segment_length ..)]
   · rw [readSegments_at file fuel pos st m body rest h ⟨hm.1, hm.2.1⟩ len, ite_eq_right hm.2.2, hs]
@@ -784,7 +784,7 @@ theorem parse_write (c : Coeffs) (s : Nat) (luma chroma : Array Nat) (v : c.Writ
   obtain ⟨k, hk⟩ := big
   have qlen : ∀ (id : UInt8) q, QuantOk q → (quantBody id q).length + 2 < 65536 := by
     intro id q h; simp [quantBody, h.size]
-  unfold parse
+  unfold parse parseWith
   rw [ite_eq_left ⟨by omega, a1, a2⟩]
   generalize hfuel : file.size = fuel
   obtain rfl : fuel = k + 9 := by omega
@@ -823,11 +823,11 @@ theorem parse_write (c : Coeffs) (s : Nat) (luma chroma : Array Nat) (v : c.Writ
   have np : st.progressive = false := by subst hst; rfl
   have iv : st.interval = 0 := by subst hst; rfl
   have rgb : isRgb st [1, 2, 3] = false := by subst hst; rfl
-  have scan' : readScan (layout [(⟨s, s, luma⟩, lumaDc, lumaAc), (⟨1, 1, chroma⟩, chromaDc, chromaAc),
-      (⟨1, 1, chroma⟩, chromaDc, chromaAc)]) 0
-      (unstuff file (file.size - (p8 + (10 + 4))) (p8 + (10 + 4)) .empty #[]).toList n #[] = .ok blocks := by
+  have scan' : plain.scan (layout [(⟨s, s, luma⟩, lumaDc, lumaAc), (⟨1, 1, chroma⟩, chromaDc, chromaAc),
+      (⟨1, 1, chroma⟩, chromaDc, chromaAc)]) 0 (plain.unstuff file (p8 + (10 + 4))) n = .ok blocks := by
+    show readScan _ 0 (unstuff file (file.size - (p8 + (10 + 4))) (p8 + (10 + 4)) .empty #[]).toList n #[] = _
     rw [us]; simpa [slotsOf] using scan
-  show readImage file st _ (p8 + (10 + 4)) = _
+  show readImage plain file st _ (p8 + (10 + 4)) = _
   simp only [readImage, fr, np, show (3 : UInt8).toNat = 3 from rfl, List.length_cons, List.length_nil]
   rw [ite_eq_right (by simp)]
   simp only [rs, res, single, List.map_cons, List.map_nil,

@@ -27,3 +27,4 @@ import Hlang.JpegSpec
 import Hlang.JpegProofs
 import Hlang.JpegProgressive
 import Hlang.JpegProgressiveProofs
+import Hlang.JpegFast
